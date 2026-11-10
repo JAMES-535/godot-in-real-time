@@ -75,14 +75,15 @@ private:
 	bool reverse_cull = false;
 	uint32_t cull_mask = 0;
 	uint32_t shadow_caster_mask = 0xFFFFFFFF;
-	bool distance_fade_enabled = false;
+	bool distance_fade_enabled = true;
 	real_t distance_fade_begin = 40.0;
 	real_t distance_fade_shadow = 50.0;
-	real_t distance_fade_length = 10.0;
+	real_t distance_fade_length = 20.0;
 	RSE::LightType type = RSE::LIGHT_DIRECTIONAL;
 	bool editor_only = false;
 	void _update_visibility();
 	BakeMode bake_mode = BAKE_DYNAMIC;
+	int shadowmask_channel = -1;
 	Ref<Texture2D> projector;
 	Color correlated_color = Color(1.0, 1.0, 1.0);
 	float temperature = 6500.0;
@@ -92,6 +93,13 @@ private:
 
 protected:
 	RID light;
+
+#ifdef TOOLS_ENABLED
+	uint64_t gizmo_color_update_msec = 0;
+	bool gizmo_color_update_pending = false;
+	void _update_gizmos_for_color();
+	void _gizmo_color_timeout();
+#endif
 
 	static void _bind_methods();
 	void _notification(int p_what);
@@ -140,6 +148,9 @@ public:
 
 	void set_bake_mode(BakeMode p_mode);
 	BakeMode get_bake_mode() const;
+
+	void set_shadowmask_channel(int p_channel);
+	int get_shadowmask_channel() const;
 
 	void set_projector(const Ref<Texture2D> &p_texture);
 	Ref<Texture2D> get_projector() const;

@@ -420,6 +420,9 @@ private:
 	uint8_t setting_max_lod = 3; // Worst quality mip level - 3 ≈ 128px for 8K texture
 	uint32_t setting_max_ops_per_second = 500; // 60 fps would be ~8 ops/frame
 	uint32_t setting_max_mb_per_second = 96; // Upload bandwidth cap, 0 = unlimited
+	uint32_t setting_max_ops_per_frame = 4; // Reloads applied per rendered frame, 0 = unlimited
+	float setting_mip_bias = 0.0f; // Negative = stream sharper mips than the derivatives alone would
+	std::atomic<float> sampler_mip_bias{ 0.0f }; // Mip bias the scene samplers apply
 	uint64_t setting_inactivity_decay_rate_ms = 5000; // Time per mip level of decay (ms)
 	uint32_t setting_budget_mb_override = UINT32_MAX;
 	uint8_t setting_min_lod_override = UINT8_MAX;
@@ -523,6 +526,7 @@ private:
 	void _texture_remove_finalize(RID p_state_rid);
 
 	uint64_t next_io_op_ticks = 0;
+	std::atomic<uint32_t> ops_this_frame{ 0 };
 	std::atomic<uint64_t> texture_streaming_total_memory = 0;
 
 	void _feedback_handle_data(const PackedByteArray &p_array, RID p_buffer);
@@ -675,6 +679,9 @@ public:
 	}
 
 	void flush_texture_streaming();
+
+	void set_sampler_mip_bias(float p_bias) { sampler_mip_bias.store(p_bias, std::memory_order_relaxed); }
+	float get_sampler_mip_bias() const { return sampler_mip_bias.load(std::memory_order_relaxed); }
 
 	TextureStreaming();
 	virtual ~TextureStreaming();

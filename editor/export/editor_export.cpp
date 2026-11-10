@@ -73,6 +73,9 @@ void EditorExport::_save() {
 				config->set_value(section, "export_filter", "exclude");
 				save_files = true;
 			} break;
+			case EditorExportPreset::EXPORT_ALL_EXCEPT_ORPHANS: {
+				config->set_value(section, "export_filter", "all_except_orphans");
+			} break;
 			case EditorExportPreset::EXPORT_CUSTOMIZED: {
 				config->set_value(section, "export_filter", "customized");
 				config->set_value(section, "customized_files", preset->get_customized_files());
@@ -342,12 +345,14 @@ void EditorExport::load_config() {
 			preset->set_custom_features(config->get_value(section, "custom_features"));
 		}
 
-		String export_filter = config->get_value(section, "export_filter");
+		String export_filter = config->get_value(section, "export_filter", "all_resources");
 
 		bool get_files = false;
 
 		if (export_filter == "all_resources") {
 			preset->set_export_filter(EditorExportPreset::EXPORT_ALL_RESOURCES);
+		} else if (export_filter == "all_except_orphans") {
+			preset->set_export_filter(EditorExportPreset::EXPORT_ALL_EXCEPT_ORPHANS);
 		} else if (export_filter == "scenes") {
 			preset->set_export_filter(EditorExportPreset::EXPORT_SELECTED_SCENES);
 			get_files = true;

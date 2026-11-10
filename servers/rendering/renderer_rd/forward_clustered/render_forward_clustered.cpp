@@ -1240,16 +1240,50 @@ void RenderForwardClustered::_setup_voxelgis(const PagedArray<RID> &p_voxelgis) 
 void RenderForwardClustered::_setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
-	scene_state.lightmaps_used = 0;
-	for (int i = 0; i < (int)p_lightmaps.size(); i++) {
-		if (i >= (int)scene_state.max_lightmaps) {
-			break;
+	LocalVector<RID> selected;
+	if (p_lightmaps.size() <= scene_state.max_lightmaps || p_render_data->instances == nullptr) {
+		for (uint32_t i = 0; i < MIN(p_lightmaps.size(), scene_state.max_lightmaps); i++) {
+			selected.push_back(p_lightmaps[i]);
+		}
+	} else {
+		HashMap<RID, uint32_t> uses;
+		for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+			const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+			if (inst->lightmap_instance.is_valid()) {
+				uses[inst->lightmap_instance] += 1;
+			}
 		}
 
-		RID lightmap = light_storage->lightmap_instance_get_lightmap(p_lightmaps[i]);
+		struct Candidate {
+			RID lightmap;
+			uint32_t uses = 0;
+		};
+		struct CandidateSort {
+			_FORCE_INLINE_ bool operator()(const Candidate &p_a, const Candidate &p_b) const {
+				return p_a.uses != p_b.uses ? p_a.uses > p_b.uses : p_a.lightmap.get_id() < p_b.lightmap.get_id();
+			}
+		};
+		LocalVector<Candidate> candidates;
+		for (const KeyValue<RID, uint32_t> &E : uses) {
+			if (light_storage->owns_lightmap_instance(E.key)) {
+				candidates.push_back({ E.key, E.value });
+			}
+		}
+		candidates.sort_custom<CandidateSort>();
+		for (uint32_t i = 0; i < MIN(candidates.size(), scene_state.max_lightmaps); i++) {
+			selected.push_back(candidates[i].lightmap);
+		}
+		if (candidates.size() > scene_state.max_lightmaps) {
+			WARN_PRINT_ONCE(vformat("%d lightmaps are used by visible objects, but only %d can be drawn at once, objects using the least used ones render without their lightmap.", candidates.size(), scene_state.max_lightmaps));
+		}
+	}
+
+	scene_state.lightmaps_used = 0;
+	for (uint32_t i = 0; i < selected.size(); i++) {
+		RID lightmap = light_storage->lightmap_instance_get_lightmap(selected[i]);
 
 		// Transform (for directional lightmaps).
-		Basis to_lm = light_storage->lightmap_instance_get_transform(p_lightmaps[i]).basis.inverse() * p_cam_transform.basis;
+		Basis to_lm = light_storage->lightmap_instance_get_transform(selected[i]).basis.inverse() * p_cam_transform.basis;
 		to_lm = to_lm.inverse().transposed(); //will transform normals
 		RendererRD::MaterialStorage::store_transform_3x3(to_lm, scene_state.lightmaps[i].normal_xform_and_specular_intensity);
 
@@ -1260,19 +1294,21 @@ void RenderForwardClustered::_setup_lightmaps(const RenderDataRD *p_render_data,
 
 		// Exposure.
 		scene_state.lightmaps[i].exposure_normalization = 1.0;
-		scene_state.lightmaps[i].flags = light_storage->lightmap_get_shadowmask_mode(lightmap);
+		scene_state.lightmaps[i].flags = uint32_t(light_storage->lightmap_get_shadowmask_mode(lightmap)) | (uint32_t(light_storage->lightmap_get_shadowmask_layers(lightmap)) << 8);
 		if (p_render_data->camera_attributes.is_valid()) {
 			float baked_exposure = light_storage->lightmap_get_baked_exposure_normalization(lightmap);
 			float enf = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
 			scene_state.lightmaps[i].exposure_normalization = enf / baked_exposure;
 		}
 
-		scene_state.lightmap_ids[i] = p_lightmaps[i];
+		scene_state.lightmap_ids[i] = selected[i];
 		scene_state.lightmap_has_sh[i] = light_storage->lightmap_uses_spherical_harmonics(lightmap);
 
 		float &specular_intensity = scene_state.lightmaps[i].normal_xform_and_specular_intensity[3];
 		specular_intensity = light_storage->lightmap_get_specular_intensity(lightmap);
 		scene_state.lightmap_has_specular[i] = scene_state.lightmap_has_sh[i] && (specular_intensity > 0.0f);
+		// Static light specular on lightmapped surfaces
+		scene_state.lightmaps[i].normal_xform_and_specular_intensity[7] = light_storage->lightmap_get_static_light_specular(lightmap);
 
 		scene_state.lightmaps_used++;
 	}
@@ -3516,9 +3552,9 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		RID default_tex = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
 		for (uint32_t i = 0; i < scene_state.max_lightmaps * 2; i++) {
 			uint32_t current_lightmap_index = i < scene_state.max_lightmaps ? i : i - scene_state.max_lightmaps;
-
-			if (p_render_data && current_lightmap_index < p_render_data->lightmaps->size()) {
-				RID base = light_storage->lightmap_instance_get_lightmap((*p_render_data->lightmaps)[current_lightmap_index]);
+			
+			if (p_render_data && current_lightmap_index < scene_state.lightmaps_used) {
+				RID base = light_storage->lightmap_instance_get_lightmap(scene_state.lightmap_ids[current_lightmap_index]);
 				RID texture;
 
 				if (i < scene_state.max_lightmaps) {

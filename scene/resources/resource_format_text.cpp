@@ -111,7 +111,10 @@ Error ResourceLoaderText::_parse_sub_resource(VariantParser::Stream *p_stream, R
 	}
 
 	String id = token.value;
-	ERR_FAIL_COND_V(!int_resources.has(id), ERR_INVALID_PARAMETER);
+	if (!int_resources.has(id)) {
+		r_err_str = vformat("SubResource(\"%s\") is used before it's defined.", id);
+		ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, vformat("%s:%d - SubResource(\"%s\") is used before it's defined (or isn't defined at all)", local_path, line, id));
+	}
 	r_res = int_resources[id];
 
 	VariantParser::get_token(p_stream, token, line, r_err_str);
@@ -1659,6 +1662,27 @@ String ResourceFormatSaverTextInstance::_write_resource(const Ref<Resource> &res
 	}
 }
 
+static String _describe_resource_for_loop(const Ref<Resource> &p_res) {
+	String label = p_res->get_class();
+	Ref<Script> scr = p_res->get_script();
+	if (scr.is_valid()) {
+		String script_name = scr->get_global_name();
+		if (script_name.is_empty()) {
+			script_name = scr->get_path().get_file();
+		}
+		if (!script_name.is_empty()) {
+			label = script_name;
+		}
+	}
+	if (!p_res->get_name().is_empty()) {
+		label += " \"" + p_res->get_name() + "\"";
+	}
+	if (!p_res->get_scene_unique_id().is_empty()) {
+		label += " (SubResource(\"" + p_res->get_scene_unique_id() + "\"))";
+	}
+	return label;
+}
+
 void ResourceFormatSaverTextInstance::_find_resources(const Variant &p_variant, bool p_main) {
 	switch (p_variant.get_type()) {
 		case Variant::OBJECT: {
@@ -1682,10 +1706,25 @@ void ResourceFormatSaverTextInstance::_find_resources(const Variant &p_variant, 
 			}
 
 			if (resource_set.has(res)) {
+				if (find_in_progress.has(res) && !loop_reported) {
+					String chain;
+					bool in_loop = false;
+					for (const FindStackEntry &entry : find_stack) {
+						in_loop = in_loop || entry.resource == res;
+						if (in_loop) {
+							chain += _describe_resource_for_loop(entry.resource) + "." + String(entry.property) + " -> ";
+						}
+					}
+					chain += _describe_resource_for_loop(res);
+					WARN_PRINT(vformat("\"%s\": embedded resources reference each other in a loop: %s. A loop can't be saved in an order that loads, so the last reference will be null (\"!int_resources.has(id)\" when loading). Break the loop, or save one of these resources to its own file.", local_path, chain));
+					loop_reported = true;
+				}
 				return;
 			}
 
 			resource_set.insert(res);
+			find_in_progress.insert(res);
+			find_stack.push_back({ res, StringName() });
 
 			List<PropertyInfo> property_list;
 
@@ -1698,6 +1737,7 @@ void ResourceFormatSaverTextInstance::_find_resources(const Variant &p_variant, 
 				PropertyInfo pi = I->get();
 
 				if (pi.usage & PROPERTY_USAGE_STORAGE) {
+					find_stack[find_stack.size() - 1].property = pi.name;
 					Variant v = res->get(I->get().name);
 
 					if (pi.usage & PROPERTY_USAGE_RESOURCE_NOT_PERSISTENT) {
@@ -1721,6 +1761,8 @@ void ResourceFormatSaverTextInstance::_find_resources(const Variant &p_variant, 
 				I = I->next();
 			}
 
+			find_stack.resize(find_stack.size() - 1);
+			find_in_progress.erase(res);
 			saved_resources.push_back(res); // Saved after, so the children it needs are available when loaded
 
 		} break;

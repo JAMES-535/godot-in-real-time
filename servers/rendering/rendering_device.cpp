@@ -4911,6 +4911,12 @@ bool RenderingDevice::uniform_set_is_valid(RID p_uniform_set) {
 	return uniform_set_owner.owns(p_uniform_set);
 }
 
+bool RenderingDevice::vertex_array_is_valid(RID p_vertex_array) {
+	_THREAD_SAFE_METHOD_
+
+	return vertex_array_owner.owns(p_vertex_array);
+}
+
 void RenderingDevice::uniform_set_set_invalidation_callback(RID p_uniform_set, InvalidationCallback p_callback, void *p_userdata) {
 	_THREAD_SAFE_METHOD_
 
@@ -8647,6 +8653,11 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	ERR_FAIL_COND_V(!main_queue, FAILED);
 
 	transfer_queue_family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_TRANSFER_BIT);
+	if (transfer_queue_family && OS::get_singleton()->has_environment("GODOT_RD_TRANSFER_QUEUE_MAIN")) {
+		// Diagnostic: run uploads on the main queue instead of a dedicated transfer queue.
+		print_line("RenderingDevice: GODOT_RD_TRANSFER_QUEUE_MAIN set, transfer workers use the main queue family.");
+		transfer_queue_family = RDD::CommandQueueFamilyID();
+	}
 	if (!transfer_queue_family) {
 		// Use main queue family if transfer queue family is not supported.
 		transfer_queue_family = main_queue_family;
@@ -8668,6 +8679,11 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	// Use the processor count as the max amount of transfer workers that can be created.
 	transfer_worker_pool_max_size = OS::get_singleton()->get_processor_count();
+	if (OS::get_singleton()->has_environment("GODOT_RD_TRANSFER_WORKERS")) {
+		// diagnostic
+		transfer_worker_pool_max_size = MAX(1u, uint32_t(OS::get_singleton()->get_environment("GODOT_RD_TRANSFER_WORKERS").to_int()));
+		print_line(vformat("RenderingDevice: GODOT_RD_TRANSFER_WORKERS set, using at most %d transfer workers.", transfer_worker_pool_max_size));
+	}
 
 	// Pre-allocate to avoid locking a mutex when indexing into them.
 	transfer_worker_pool.resize(transfer_worker_pool_max_size);

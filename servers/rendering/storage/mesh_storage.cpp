@@ -30,6 +30,13 @@
 
 #include "mesh_storage.h"
 
+RendererMeshStorage::EncodeVertexBufferFunc RendererMeshStorage::encode_vertex_buffer_func = nullptr;
+RendererMeshStorage::EncodeVertexBufferBoundFunc RendererMeshStorage::encode_vertex_buffer_bound_func = nullptr;
+RendererMeshStorage::DecodeVertexBufferFunc RendererMeshStorage::decode_vertex_buffer_func = nullptr;
+RendererMeshStorage::EncodeIndexBufferFunc RendererMeshStorage::encode_index_buffer_func = nullptr;
+RendererMeshStorage::EncodeIndexBufferBoundFunc RendererMeshStorage::encode_index_buffer_bound_func = nullptr;
+RendererMeshStorage::DecodeIndexBufferFunc RendererMeshStorage::decode_index_buffer_func = nullptr;
+
 #include "core/config/engine.h"
 #include "core/math/transform_interpolator.h"
 

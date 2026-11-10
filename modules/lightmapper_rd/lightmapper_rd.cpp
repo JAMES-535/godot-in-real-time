@@ -68,8 +68,9 @@ void LightmapperRD::add_mesh(const MeshData &p_mesh) {
 	mesh_instances.push_back(mi);
 }
 
-void LightmapperRD::add_directional_light(const String &p_name, bool p_static, const Vector3 &p_direction, const Color &p_color, float p_energy, float p_indirect_energy, float p_angular_distance, float p_shadow_blur) {
+void LightmapperRD::add_directional_light(const String &p_name, bool p_static, const Vector3 &p_direction, const Color &p_color, float p_energy, float p_indirect_energy, float p_angular_distance, float p_shadow_blur, int p_shadowmask_channel) {
 	Light l;
+	l.mask_channel = p_shadowmask_channel;
 	l.type = LIGHT_TYPE_DIRECTIONAL;
 	l.direction[0] = p_direction.x;
 	l.direction[1] = p_direction.y;
@@ -90,8 +91,9 @@ void LightmapperRD::add_directional_light(const String &p_name, bool p_static, c
 	light_metadata.push_back(md);
 }
 
-void LightmapperRD::add_omni_light(const String &p_name, bool p_static, const Vector3 &p_position, const Color &p_color, float p_energy, float p_indirect_energy, float p_range, float p_attenuation, float p_size, float p_shadow_blur) {
+void LightmapperRD::add_omni_light(const String &p_name, bool p_static, const Vector3 &p_position, const Color &p_color, float p_energy, float p_indirect_energy, float p_range, float p_attenuation, float p_size, float p_shadow_blur, int p_shadowmask_channel) {
 	Light l;
+	l.mask_channel = p_shadowmask_channel;
 	l.type = LIGHT_TYPE_OMNI;
 	l.position[0] = p_position.x;
 	l.position[1] = p_position.y;
@@ -114,8 +116,9 @@ void LightmapperRD::add_omni_light(const String &p_name, bool p_static, const Ve
 	light_metadata.push_back(md);
 }
 
-void LightmapperRD::add_spot_light(const String &p_name, bool p_static, const Vector3 &p_position, const Vector3 &p_direction, const Color &p_color, float p_energy, float p_indirect_energy, float p_range, float p_attenuation, float p_spot_angle, float p_spot_attenuation, float p_size, float p_shadow_blur) {
+void LightmapperRD::add_spot_light(const String &p_name, bool p_static, const Vector3 &p_position, const Vector3 &p_direction, const Color &p_color, float p_energy, float p_indirect_energy, float p_range, float p_attenuation, float p_spot_angle, float p_spot_attenuation, float p_size, float p_shadow_blur, int p_shadowmask_channel) {
 	Light l;
+	l.mask_channel = p_shadowmask_channel;
 	l.type = LIGHT_TYPE_SPOT;
 	l.position[0] = p_position.x;
 	l.position[1] = p_position.y;
@@ -982,15 +985,15 @@ Ref<Image> LightmapperRD::_read_pfm(const String &p_name, bool p_shadowmask) {
 	return img;
 }
 
-LightmapperRD::BakeError LightmapperRD::_denoise_oidn(RenderingDevice *p_rd, RID p_source_light_tex, RID p_source_normal_tex, RID p_dest_light_tex, const Size2i &p_atlas_size, int p_atlas_slices, bool p_bake_sh, bool p_shadowmask, const String &p_exe) {
+LightmapperRD::BakeError LightmapperRD::_denoise_oidn(RenderingDevice *p_rd, RID p_source_light_tex, RID p_source_normal_tex, RID p_dest_light_tex, const Size2i &p_atlas_size, int p_atlas_slices, int p_slices_per_atlas, bool p_shadowmask, const String &p_exe) {
 	Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
 
 	for (int i = 0; i < p_atlas_slices; i++) {
 		String fname_norm_in = EditorPaths::get_singleton()->get_cache_dir().path_join(vformat("temp_norm_%d.pfm", i));
 		_store_pfm(p_rd, p_source_normal_tex, i, p_atlas_size, fname_norm_in, false);
 
-		for (int j = 0; j < (p_bake_sh ? 4 : 1); j++) {
-			int index = i * (p_bake_sh ? 4 : 1) + j;
+		for (int j = 0; j < p_slices_per_atlas; j++) {
+			int index = i * p_slices_per_atlas + j;
 			String fname_light_in = EditorPaths::get_singleton()->get_cache_dir().path_join(vformat("temp_light_%d.pfm", index));
 			String fname_out = EditorPaths::get_singleton()->get_cache_dir().path_join(vformat("temp_denoised_%d.pfm", index));
 
@@ -1048,7 +1051,7 @@ LightmapperRD::BakeError LightmapperRD::_denoise_oidn(RenderingDevice *p_rd, RID
 	return BAKE_OK;
 }
 
-LightmapperRD::BakeError LightmapperRD::_denoise(RenderingDevice *p_rd, Ref<RDShaderFile> &p_compute_shader, const RID &p_compute_base_uniform_set, PushConstant &p_push_constant, RID p_source_light_tex, RID p_source_normal_tex, RID p_dest_light_tex, RID p_unocclude_tex, float p_denoiser_strength, int p_denoiser_range, const Size2i &p_atlas_size, int p_atlas_slices, bool p_bake_sh, BakeStepFunc p_step_function, void *p_bake_userdata) {
+LightmapperRD::BakeError LightmapperRD::_denoise(RenderingDevice *p_rd, Ref<RDShaderFile> &p_compute_shader, const RID &p_compute_base_uniform_set, PushConstant &p_push_constant, RID p_source_light_tex, RID p_source_normal_tex, RID p_dest_light_tex, RID p_unocclude_tex, float p_denoiser_strength, int p_denoiser_range, const Size2i &p_atlas_size, int p_atlas_slices, int p_slices_per_atlas, BakeStepFunc p_step_function, void *p_bake_userdata) {
 	RID denoise_params_buffer = p_rd->uniform_buffer_create(sizeof(DenoiseParams));
 	DenoiseParams denoise_params;
 	denoise_params.spatial_bandwidth = 5.0f;
@@ -1057,7 +1060,7 @@ LightmapperRD::BakeError LightmapperRD::_denoise(RenderingDevice *p_rd, Ref<RDSh
 	denoise_params.normal_bandwidth = 0.1f;
 	denoise_params.filter_strength = 10.0f;
 	denoise_params.half_search_window = p_denoiser_range;
-	denoise_params.slice_count = p_bake_sh ? 4 : 1;
+	denoise_params.slice_count = p_slices_per_atlas;
 	p_rd->buffer_update(denoise_params_buffer, 0, sizeof(DenoiseParams), &denoise_params);
 
 	Vector<RD::Uniform> uniforms = dilate_or_denoise_common_uniforms(p_source_light_tex, p_dest_light_tex);
@@ -1093,7 +1096,7 @@ LightmapperRD::BakeError LightmapperRD::_denoise(RenderingDevice *p_rd, Ref<RDSh
 	// We use a region with 1/4 the amount of pixels if we're denoising SH lightmaps, as
 	// all four of them are denoised in the shader in one dispatch.
 	const int user_region_size = Math::nearest_power_of_2_templated(int(GLOBAL_GET("rendering/lightmapping/bake_performance/region_size")));
-	const int max_region_size = p_bake_sh ? user_region_size / 2 : user_region_size;
+	const int max_region_size = p_slices_per_atlas > 1 ? user_region_size / 2 : user_region_size;
 	int x_regions = Math::division_round_up(p_atlas_size.width, max_region_size);
 	int y_regions = Math::division_round_up(p_atlas_size.height, max_region_size);
 	for (int s = 0; s < p_atlas_slices; s++) {
@@ -1158,6 +1161,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	}
 	lightmap_textures.clear();
 	shadowmask_textures.clear();
+	shadowmask_layers = 0;
 	int grid_size = 128;
 
 	/* STEP 1: Fetch material textures and compute the bounds */
@@ -1188,6 +1192,17 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			WARN_PRINT("Shadowmask disabled: no directional light with their bake mode set to dynamic exists.");
 		}
 	}
+
+	int max_mask_channel = -1;
+	for (int i = 0; i < lights.size(); i++) {
+		if (lights[i].static_bake && lights[i].mask_channel > 0) {
+			max_mask_channel = MAX(max_mask_channel, lights[i].mask_channel);
+		}
+	}
+	const int mask_layers = max_mask_channel >= 0 ? (max_mask_channel / 3 + 1) : (p_bake_shadowmask ? 1 : 0);
+	const bool bake_masks = mask_layers > 0;
+	const int mask_slices = atlas_slices * mask_layers;
+	shadowmask_layers = mask_layers;
 
 #ifdef DEBUG_TEXTURES
 	for (int i = 0; i < atlas_slices; i++) {
@@ -1268,7 +1283,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	rd->free_rid(light_accum_tex); \
 	rd->free_rid(light_environment_tex); \
 	rd->free_rid(area_light_atlas_tex); \
-	if (p_bake_shadowmask) { \
+	if (bake_masks) { \
 		rd->free_rid(shadowmask_tex); \
 		rd->free_rid(shadowmask_tex2); \
 	}
@@ -1306,14 +1321,16 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT;
 
 		// shadowmask
-		if (p_bake_shadowmask) {
+		if (bake_masks) {
 			tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+			tf.array_layers = mask_slices;
 
 			shadowmask_tex = rd->texture_create(tf, RD::TextureView());
-			rd->texture_clear(shadowmask_tex, Color(0, 0, 0, 0), 0, 1, 0, atlas_slices);
+			rd->texture_clear(shadowmask_tex, Color(0, 0, 0, 0), 0, 1, 0, mask_slices);
 
 			shadowmask_tex2 = rd->texture_create(tf, RD::TextureView());
-			rd->texture_clear(shadowmask_tex2, Color(0, 0, 0, 0), 0, 1, 0, atlas_slices);
+			rd->texture_clear(shadowmask_tex2, Color(0, 0, 0, 0), 0, 1, 0, mask_slices);
+			tf.array_layers = atlas_slices;
 		}
 
 		// lightmap
@@ -1374,7 +1391,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		}
 
 		bool textures_ok = albedo_array_tex.is_valid() && emission_array_tex.is_valid() && normal_tex.is_valid() && position_tex.is_valid() && unocclude_tex.is_valid() && light_source_tex.is_valid() && light_accum_tex.is_valid() && light_dest_tex.is_valid() && light_environment_tex.is_valid() && area_light_atlas_tex.is_valid();
-		if (p_bake_shadowmask) {
+		if (bake_masks) {
 			textures_ok = textures_ok && shadowmask_tex.is_valid() && shadowmask_tex2.is_valid();
 		}
 		if (!textures_ok) {
@@ -1382,7 +1399,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			const uint64_t texels = uint64_t(atlas_size.width) * uint64_t(atlas_size.height) * uint64_t(atlas_slices);
 			uint64_t bytes = texels * (4 + 8 + 8 + 16 + 16 + 8); // albedo, emission, normal, position, unocclude, light_source.
 			bytes += texels * 8 * 2 * (p_bake_sh ? 4 : 1); // light_accum + light_dest.
-			if (p_bake_shadowmask) {
+			if (bake_masks) {
 				bytes += texels * 4 * 2;
 			}
 			RID *all[] = { &albedo_array_tex, &emission_array_tex, &normal_tex, &position_tex, &unocclude_tex, &light_source_tex, &light_accum_tex, &light_dest_tex, &light_environment_tex, &area_light_atlas_tex, &shadowmask_tex, &shadowmask_tex2 };
@@ -1434,7 +1451,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	int shadowmask_light_idx = -1;
 
 	// Find the directional light index in the sorted lights array.
-	if (p_bake_shadowmask) {
+	if (bake_masks) {
 		int shadowmask_lights_count = 0;
 
 		for (int i = 0; i < lights.size(); i++) {
@@ -1485,6 +1502,8 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	bake_parameters.bounces = p_bounces;
 	bake_parameters.bounce_indirect_energy = p_bounce_indirect_energy;
 	bake_parameters.shadowmask_light_idx = shadowmask_light_idx;
+	directional_shadowmask = shadowmask_light_idx >= 0;
+	bake_parameters.shadowmask_layers = mask_layers;
 	// Same number of rays for transparency regardless of quality (it's more of a retry rather than shooting new ones).
 	bake_parameters.transparency_rays = GLOBAL_GET("rendering/lightmapping/bake_performance/max_transparency_rays");
 	bake_parameters.supersampling_factor = p_supersampling_factor;
@@ -1700,7 +1719,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		defines += "\n#define USE_LIGHT_TEXTURE_FOR_BOUNCES\n";
 	}
 
-	if (p_bake_shadowmask) {
+	if (bake_masks) {
 		defines += "\n#define USE_SHADOWMASK\n";
 	}
 
@@ -1883,7 +1902,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 				uniforms.push_back(u);
 			}
 
-			if (p_bake_shadowmask) {
+			if (bake_masks) {
 				RD::Uniform u;
 				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
 				u.binding = 5;
@@ -2247,26 +2266,26 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			BakeError error;
 			if (denoiser == 1) {
 				// OIDN (external).
-				error = _denoise_oidn(rd, light_accum_tex, normal_tex, light_accum_tex, atlas_size, atlas_slices, p_bake_sh, false, oidn_path);
+				error = _denoise_oidn(rd, light_accum_tex, normal_tex, light_accum_tex, atlas_size, atlas_slices, p_bake_sh ? 4 : 1, false, oidn_path);
 			} else {
 				// JNLM (built-in).
 				SWAP(light_accum_tex, light_accum_tex2);
-				error = _denoise(rd, compute_shader, compute_base_uniform_set, push_constant, light_accum_tex2, normal_tex, light_accum_tex, unocclude_tex, p_denoiser_strength, p_denoiser_range, atlas_size, atlas_slices, p_bake_sh, p_step_function, p_bake_userdata);
+				error = _denoise(rd, compute_shader, compute_base_uniform_set, push_constant, light_accum_tex2, normal_tex, light_accum_tex, unocclude_tex, p_denoiser_strength, p_denoiser_range, atlas_size, atlas_slices, p_bake_sh ? 4 : 1, p_step_function, p_bake_userdata);
 			}
 			if (unlikely(error != BAKE_OK)) {
 				return error;
 			}
 		}
 
-		if (p_bake_shadowmask) {
+		if (bake_masks) {
 			BakeError error;
 			if (denoiser == 1) {
 				// OIDN (external).
-				error = _denoise_oidn(rd, shadowmask_tex, normal_tex, shadowmask_tex, atlas_size, atlas_slices, false, true, oidn_path);
+				error = _denoise_oidn(rd, shadowmask_tex, normal_tex, shadowmask_tex, atlas_size, atlas_slices, mask_layers, true, oidn_path);
 			} else {
 				// JNLM (built-in).
 				SWAP(shadowmask_tex, shadowmask_tex2);
-				error = _denoise(rd, compute_shader, compute_base_uniform_set, push_constant, shadowmask_tex2, normal_tex, shadowmask_tex, unocclude_tex, p_denoiser_strength, p_denoiser_range, atlas_size, atlas_slices, false, p_step_function, p_bake_userdata);
+				error = _denoise(rd, compute_shader, compute_base_uniform_set, push_constant, shadowmask_tex2, normal_tex, shadowmask_tex, unocclude_tex, p_denoiser_strength, p_denoiser_range, atlas_size, atlas_slices, mask_layers, p_step_function, p_bake_userdata);
 			}
 			if (unlikely(error != BAKE_OK)) {
 				return error;
@@ -2283,9 +2302,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			return error;
 		}
 
-		if (p_bake_shadowmask) {
+		if (bake_masks) {
 			SWAP(shadowmask_tex, shadowmask_tex2);
-			error = _dilate(rd, compute_shader, compute_base_uniform_set, push_constant, shadowmask_tex2, shadowmask_tex, atlas_size, atlas_slices);
+			error = _dilate(rd, compute_shader, compute_base_uniform_set, push_constant, shadowmask_tex2, shadowmask_tex, atlas_size, mask_slices);
 			if (unlikely(error != BAKE_OK)) {
 				return error;
 			}
@@ -2468,11 +2487,11 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		lightmap_textures.push_back(img);
 	}
 
-	if (p_bake_shadowmask) {
-		for (int i = 0; i < atlas_slices; i++) {
+	if (bake_masks) {
+		for (int i = 0; i < mask_slices; i++) {
 			Vector<uint8_t> s = rd->texture_get_data(shadowmask_tex, i);
 			Ref<Image> img = Image::create_from_data(atlas_size.width, atlas_size.height, false, Image::FORMAT_RGBA8, s);
-			img->convert(Image::FORMAT_R8);
+			img->convert(max_mask_channel >= 0 ? Image::FORMAT_RGB8 : Image::FORMAT_R8);
 			shadowmask_textures.push_back(img);
 		}
 	}
@@ -2563,4 +2582,12 @@ Vector<Color> LightmapperRD::get_bake_probe_sh(int p_probe) const {
 }
 
 LightmapperRD::LightmapperRD() {
+}
+
+int LightmapperRD::get_shadowmask_layers() const {
+	return shadowmask_layers;
+}
+
+bool LightmapperRD::has_directional_shadowmask() const {
+	return directional_shadowmask;
 }

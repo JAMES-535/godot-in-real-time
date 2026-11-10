@@ -3261,7 +3261,24 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 	Fence *fence = (Fence *)(p_fence.id);
 	VkResult fence_status = vkGetFenceStatus(vk_device, fence->vk_fence);
 	if (fence_status == VK_NOT_READY) {
-		VkResult err = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, UINT64_MAX);
+		uint32_t timeouts = 0;
+		VkResult err;
+		do {
+			err = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, 5000000000ull);
+			if (err == VK_TIMEOUT) {
+				timeouts++;
+				uint32_t image_semaphores = 0;
+				if (fence->queue_signaled_from != nullptr) {
+					for (const Pair<Fence *, uint32_t> &pair : fence->queue_signaled_from->image_semaphores_for_fences) {
+						if (pair.first == fence) {
+							image_semaphores++;
+						}
+					}
+				}
+				ERR_PRINT(vformat("Vulkan fence not signaled after %d s (fence status %d, queue %s, waited on %d swapchain acquire semaphores) Still waiting.",
+						timeouts * 5, int(vkGetFenceStatus(vk_device, fence->vk_fence)), fence->queue_signaled_from != nullptr ? String::num_uint64(uint64_t(fence->queue_signaled_from)) : String("none"), image_semaphores));
+			}
+		} while (err == VK_TIMEOUT);
 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't wait for Vulkan fence (VkResult error %d).", err));
 	}
 

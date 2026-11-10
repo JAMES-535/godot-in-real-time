@@ -64,6 +64,7 @@ public:
 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) = 0;
 	virtual uint32_t light_get_shadow_caster_mask(RID p_light) const = 0;
 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
+	virtual void light_set_shadowmask_channel(RID p_light, int p_channel) = 0;
 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
 
 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) = 0;
@@ -106,6 +107,7 @@ public:
 	virtual void light_instance_set_aabb(RID p_light_instance, const AABB &p_aabb) = 0;
 	virtual void light_instance_set_shadow_transform(RID p_light_instance, const Projection &p_projection, const Transform3D &p_transform, float p_far, float p_split, int p_pass, float p_shadow_texel_size, float p_bias_scale = 1.0, float p_range_begin = 0, const Vector2 &p_uv_scale = Vector2()) = 0;
 	virtual void light_instance_mark_visible(RID p_light_instance) = 0;
+	virtual void light_instance_set_shadow_empty(RID p_light_instance, bool p_empty) = 0;
 	virtual bool light_instances_can_render_shadow_cube() const {
 		return true;
 	}
@@ -189,8 +191,11 @@ public:
 	virtual void lightmap_set_shadowmask_textures(RID p_lightmap, RID p_shadow) = 0;
 	virtual RSE::ShadowmaskMode lightmap_get_shadowmask_mode(RID p_lightmap) = 0;
 	virtual void lightmap_set_shadowmask_mode(RID p_lightmap, RSE::ShadowmaskMode p_mode) = 0;
+	virtual void lightmap_set_shadowmask_layers(RID p_lightmap, int p_layers) = 0;
 	virtual float lightmap_get_specular_intensity(RID p_lightmap) = 0;
 	virtual void lightmap_set_specular_intensity(RID p_lightmap, float p_intensity) = 0;
+	virtual float lightmap_get_static_light_specular(RID p_lightmap) = 0;
+	virtual void lightmap_set_static_light_specular(RID p_lightmap, float p_intensity) = 0;
 
 	/* LIGHTMAP INSTANCE */
 

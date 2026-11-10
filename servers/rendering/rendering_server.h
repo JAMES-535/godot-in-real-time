@@ -325,6 +325,7 @@ public:
 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) = 0;
 
 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
+	virtual void light_set_shadowmask_channel(RID p_light, int p_channel) = 0;
 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
 
 	// Omni light
@@ -438,8 +439,11 @@ public:
 	virtual void lightmap_set_shadowmask_textures(RID p_lightmap, RID p_shadow) = 0;
 	virtual RSE::ShadowmaskMode lightmap_get_shadowmask_mode(RID p_lightmap) = 0;
 	virtual void lightmap_set_shadowmask_mode(RID p_lightmap, RSE::ShadowmaskMode p_mode) = 0;
+	virtual void lightmap_set_shadowmask_layers(RID p_lightmap, int p_layers) = 0;
 	virtual float lightmap_get_specular_intensity(RID p_lightmap) = 0;
 	virtual void lightmap_set_specular_intensity(RID p_lightmap, float p_intensity) = 0;
+	virtual float lightmap_get_static_light_specular(RID p_lightmap) = 0;
+	virtual void lightmap_set_static_light_specular(RID p_lightmap, float p_intensity) = 0;
 
 	/* PARTICLES API */
 

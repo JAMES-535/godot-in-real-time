@@ -898,7 +898,7 @@ void main() {
 	vec3 light_for_bounces = vec3(0.0);
 
 #ifdef USE_SHADOWMASK
-	float shadowmask_value = 0.0f;
+	vec3 mask_value[3] = vec3[](vec3(0.0), vec3(0.0), vec3(0.0));
 #endif
 
 #ifdef USE_SH_LIGHTMAPS
@@ -980,7 +980,10 @@ void main() {
 
 #ifdef USE_SHADOWMASK
 		if (lights.data[i].type == LIGHT_TYPE_DIRECTIONAL && i == bake_params.shadowmask_light_idx) {
-			shadowmask_value = max(shadowmask_value, shadow);
+			mask_value[0].x = max(mask_value[0].x, shadow);
+		} else if (lights.data[i].static_bake && lights.data[i].mask_channel > 0 && lights.data[i].mask_channel < 9) {
+			int c = lights.data[i].mask_channel;
+			mask_value[c / 3][c % 3] = max(mask_value[c / 3][c % 3], shadow);
 		}
 #endif
 	}
@@ -1000,7 +1003,9 @@ void main() {
 #endif
 
 #ifdef USE_SHADOWMASK
-	imageStore(shadowmask, ivec3(atlas_pos, params.atlas_slice), vec4(shadowmask_value, shadowmask_value, shadowmask_value, 1.0));
+	for (uint l = 0; l < bake_params.shadowmask_layers; l++) {
+		imageStore(shadowmask, ivec3(atlas_pos, int(params.atlas_slice * bake_params.shadowmask_layers + l)), vec4(mask_value[l], 1.0));
+	}
 #endif
 
 #endif // MODE_DIRECT_LIGHT

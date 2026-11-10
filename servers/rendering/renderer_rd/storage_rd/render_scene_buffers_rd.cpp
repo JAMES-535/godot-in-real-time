@@ -32,6 +32,10 @@
 #include "render_scene_buffers_rd.compat.inc"
 
 #include "core/object/class_db.h"
+#include "modules/modules_enabled.gen.h" // for texture streaming
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+#include "modules/texture_streaming/texture_streaming.h"
+#endif
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
@@ -122,6 +126,12 @@ void RenderSceneBuffersRD::update_samplers() {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	material_storage->samplers_rd_free(samplers);
 	samplers = material_storage->samplers_rd_allocate(computed_mipmap_bias, anisotropic_filtering_level);
+
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+	if (TextureStreaming::get_singleton()) {
+		TextureStreaming::get_singleton()->set_sampler_mip_bias(computed_mipmap_bias);
+	}
+#endif
 }
 
 void RenderSceneBuffersRD::cleanup() {

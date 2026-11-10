@@ -770,7 +770,7 @@ void RenderForwardMobile::_setup_lightmaps(const RenderDataRD *p_render_data, co
 
 		// Exposure.
 		scene_state.lightmaps[i].exposure_normalization = 1.0;
-		scene_state.lightmaps[i].flags = light_storage->lightmap_get_shadowmask_mode(lightmap);
+		scene_state.lightmaps[i].flags = uint32_t(light_storage->lightmap_get_shadowmask_mode(lightmap)) | (uint32_t(light_storage->lightmap_get_shadowmask_layers(lightmap)) << 8);
 		if (p_render_data->camera_attributes.is_valid()) {
 			float baked_exposure = light_storage->lightmap_get_baked_exposure_normalization(lightmap);
 			float enf = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
@@ -783,6 +783,8 @@ void RenderForwardMobile::_setup_lightmaps(const RenderDataRD *p_render_data, co
 		float &specular_intensity = scene_state.lightmaps[i].normal_xform_and_specular_intensity[3];
 		specular_intensity = light_storage->lightmap_get_specular_intensity(lightmap);
 		scene_state.lightmap_has_specular[i] = scene_state.lightmap_has_sh[i] && (specular_intensity > 0.0f);
+		// Stati light specular on lightmapped surfaces
+		scene_state.lightmaps[i].normal_xform_and_specular_intensity[7] = light_storage->lightmap_get_static_light_specular(lightmap);
 
 		scene_state.lightmaps_used++;
 	}

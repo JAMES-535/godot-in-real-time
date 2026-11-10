@@ -67,6 +67,7 @@ private:
 		bool negative = false;
 		bool reverse_cull = false;
 		RSE::LightBakeMode bake_mode = RSE::LIGHT_BAKE_DYNAMIC;
+		int shadowmask_channel = -1;
 		uint32_t max_sdfgi_cascade = 2;
 		uint32_t cull_mask = 0xFFFFFFFF;
 		uint32_t shadow_caster_mask = 0xFFFFFFFF;
@@ -128,6 +129,7 @@ private:
 		HashSet<RID> shadow_atlases; //shadow atlases where this light is registered
 
 		ForwardID forward_id = -1;
+		bool shadow_empty = false; // Baked light with no dynamic caster in range
 
 		LightInstance() {}
 	};
@@ -154,7 +156,8 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		float shadowmask_channel; // Static shadow mask channel
+		float pad;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -208,7 +211,8 @@ private:
 		float shadow_opacity;
 		float fade_from;
 		float fade_to;
-		uint32_t pad[2];
+		float shadowmask_channel;
+		uint32_t pad;
 		uint32_t bake_mode;
 		float volumetric_fog_energy;
 		float shadow_bias[4];
@@ -363,6 +367,8 @@ private:
 		PackedInt32Array tetrahedra;
 		PackedInt32Array bsp_tree;
 		float specular_intensity = 0.0f;
+		float static_light_specular = 1.0f;
+		int shadowmask_layers = 0;
 
 		struct BSP {
 			static const int32_t EMPTY_LEAF = INT32_MIN;
@@ -513,6 +519,7 @@ public:
 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) override;
 	virtual uint32_t light_get_shadow_caster_mask(RID p_light) const override;
 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) override;
+	virtual void light_set_shadowmask_channel(RID p_light, int p_channel) override;
 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) override;
 
 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) override;
@@ -633,6 +640,7 @@ public:
 	virtual void light_instance_set_aabb(RID p_light_instance, const AABB &p_aabb) override;
 	virtual void light_instance_set_shadow_transform(RID p_light_instance, const Projection &p_projection, const Transform3D &p_transform, float p_far, float p_split, int p_pass, float p_shadow_texel_size, float p_bias_scale = 1.0, float p_range_begin = 0, const Vector2 &p_uv_scale = Vector2()) override;
 	virtual void light_instance_mark_visible(RID p_light_instance) override;
+	virtual void light_instance_set_shadow_empty(RID p_light_instance, bool p_empty) override;
 
 	virtual bool light_instance_is_shadow_visible_at_position(RID p_light_instance, const Vector3 &p_position) const override {
 		const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
@@ -1038,8 +1046,12 @@ public:
 	virtual void lightmap_set_shadowmask_textures(RID p_lightmap, RID p_shadow) override;
 	virtual RSE::ShadowmaskMode lightmap_get_shadowmask_mode(RID p_lightmap) override;
 	virtual void lightmap_set_shadowmask_mode(RID p_lightmap, RSE::ShadowmaskMode p_mode) override;
+	int lightmap_get_shadowmask_layers(RID p_lightmap);
+	virtual void lightmap_set_shadowmask_layers(RID p_lightmap, int p_layers) override;
 	virtual float lightmap_get_specular_intensity(RID p_lightmap) override;
 	virtual void lightmap_set_specular_intensity(RID p_lightmap, float p_intensity) override;
+	virtual float lightmap_get_static_light_specular(RID p_lightmap) override;
+	virtual void lightmap_set_static_light_specular(RID p_lightmap, float p_intensity) override;
 
 	virtual float lightmap_get_probe_capture_update_speed() const override {
 		return lightmap_probe_capture_update_speed;

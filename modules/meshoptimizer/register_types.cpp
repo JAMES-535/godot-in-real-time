@@ -31,6 +31,7 @@
 #include "register_types.h"
 
 #include "scene/resources/surface_tool.h"
+#include "servers/rendering/storage/mesh_storage.h"
 
 #include <thirdparty/meshoptimizer/meshoptimizer.h>
 
@@ -48,6 +49,13 @@ void initialize_meshoptimizer_module(ModuleInitializationLevel p_level) {
 	SurfaceTool::remap_vertex_func = meshopt_remapVertexBuffer;
 	SurfaceTool::remap_index_func = meshopt_remapIndexBuffer;
 	SurfaceTool::generate_tangents_func = meshopt_generateTangents;
+
+	RendererMeshStorage::encode_vertex_buffer_func = meshopt_encodeVertexBuffer;
+	RendererMeshStorage::encode_vertex_buffer_bound_func = meshopt_encodeVertexBufferBound;
+	RendererMeshStorage::decode_vertex_buffer_func = meshopt_decodeVertexBuffer;
+	RendererMeshStorage::encode_index_buffer_func = meshopt_encodeIndexBuffer;
+	RendererMeshStorage::encode_index_buffer_bound_func = meshopt_encodeIndexBufferBound;
+	RendererMeshStorage::decode_index_buffer_func = meshopt_decodeIndexBuffer;
 }
 
 void uninitialize_meshoptimizer_module(ModuleInitializationLevel p_level) {

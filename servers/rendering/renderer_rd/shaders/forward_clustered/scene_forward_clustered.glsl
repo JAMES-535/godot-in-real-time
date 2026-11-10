@@ -906,7 +906,7 @@ layout(location = 2) in vec4 color_interp;
 layout(location = 3) in vec2 uv_interp;
 #endif
 
-#if defined(TEXTURE_STREAMING)
+#if defined(TEXTURE_STREAMING) || defined(STREAMING_UV_USED)
 vec2 streaming_uv;
 #endif
 
@@ -1921,6 +1921,20 @@ void fragment_shader(in SceneData scene_data) {
 			vec3 n = normalize(normal_xform * indirect_normal);
 			float en = lightmaps.data[ofs].exposure_normalization;
 
+#if defined(SUBTRACTIVE_SHADOWS)
+			subtractive_specular = lightmaps.data[ofs].normal_xform_and_specular_intensity[1][3];
+			{
+				const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+				vec3 l1 = vec3(dot(lm_light_l0 * lm_light_l1p1, lw), dot(lm_light_l0 * lm_light_l1n1, lw), dot(lm_light_l0 * lm_light_l1_0, lw));
+				float l1_len = length(l1);
+				float l0_luma = dot(lm_light_l0, lw);
+				if (l1_len > 1e-5 && l0_luma > 1e-5) {
+					subtractive_lightmap_dir = normalize((l1 / l1_len) * normal_xform);
+					subtractive_directionality = clamp(l1_len / l0_luma, 0.0, 1.0);
+				}
+			}
+#endif
+
 			vec3 sh_light = lm_light_l0;
 			sh_light += lm_light_l0 * lm_light_l1n1 * n.y * 4.0;
 			sh_light += lm_light_l0 * lm_light_l1_0 * n.z * 4.0;
@@ -1986,6 +2000,9 @@ void fragment_shader(in SceneData scene_data) {
 			}
 
 		} else {
+#if defined(SUBTRACTIVE_SHADOWS)
+			subtractive_specular = lightmaps.data[ofs].normal_xform_and_specular_intensity[1][3];
+#endif
 			if (sc_use_lightmap_bicubic_filter()) {
 				ambient_light += textureArray_bicubic(lightmap_textures[ofs], uvw, lightmaps.data[ofs].light_texture_size).rgb * lightmaps.data[ofs].exposure_normalization;
 			} else {
@@ -2444,18 +2461,34 @@ void fragment_shader(in SceneData scene_data) {
 
 		if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 			const uint ofs = instances.data[instance_index].gi_offset & 0xFFFF;
-			shadowmask_mode = lightmaps.data[ofs].flags;
+			shadowmask_mode = lightmaps.data[ofs].flags & 0xFFu;
 
-			if (shadowmask_mode != LIGHTMAP_SHADOWMASK_MODE_NONE) {
+			const uint mask_layers = (lightmaps.data[ofs].flags >> 8u) & 0xFu;
+			if (shadowmask_mode != LIGHTMAP_SHADOWMASK_MODE_NONE || mask_layers > 0u) {
 				const uint slice = instances.data[instance_index].gi_offset >> 16;
 				const vec2 scaled_uv = uv2 * instances.data[instance_index].lightmap_uv_scale.zw + instances.data[instance_index].lightmap_uv_scale.xy;
-				const vec3 uvw = vec3(scaled_uv, float(slice));
-
-				if (sc_use_lightmap_bicubic_filter()) {
-					shadowmask = textureArray_bicubic(lightmap_textures[MAX_LIGHTMAP_TEXTURES + ofs], uvw, lightmaps.data[ofs].light_texture_size).x;
-				} else {
-					shadowmask = textureLod(sampler2DArray(lightmap_textures[MAX_LIGHTMAP_TEXTURES + ofs], SAMPLER_LINEAR_CLAMP), uvw, 0.0).x;
+				const uint layers = max(mask_layers, 1u);
+				// mask layers
+				for (uint l = 0u; l < layers; l++) {
+					const vec3 uvw = vec3(scaled_uv, float(slice * layers + l));
+					vec3 m;
+					if (sc_use_lightmap_bicubic_filter()) {
+						m = textureArray_bicubic(lightmap_textures[MAX_LIGHTMAP_TEXTURES + ofs], uvw, lightmaps.data[ofs].light_texture_size).xyz;
+					} else {
+						m = textureLod(sampler2DArray(lightmap_textures[MAX_LIGHTMAP_TEXTURES + ofs], SAMPLER_LINEAR_CLAMP), uvw, 0.0).xyz;
+					}
+					if (l == 0u && shadowmask_mode != LIGHTMAP_SHADOWMASK_MODE_NONE) {
+						shadowmask = m.x;
+					}
+#if defined(SUBTRACTIVE_SHADOWS)
+					if (l < 3u) {
+						subtractive_mask[l] = m;
+					}
+#endif
 				}
+#if defined(SUBTRACTIVE_SHADOWS)
+				subtractive_mask_channels = int(mask_layers) * 3;
+#endif
 			}
 		}
 
@@ -2728,7 +2761,7 @@ void fragment_shader(in SceneData scene_data) {
 			bool directional_subtractive = false;
 			if (directional_lights.data[i].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 #if defined(SUBTRACTIVE_SHADOWS)
-				if (directional_lights.data[i].shadow_opacity <= 0.001) {
+				if (directional_lights.data[i].shadow_opacity <= 0.001 && subtractive_specular <= 0.0) {
 					continue;
 				}
 				directional_subtractive = true;
@@ -2801,10 +2834,22 @@ void fragment_shader(in SceneData scene_data) {
 
 			blur_shadow(shadow);
 
+			half directional_specular_amount = half(directional_lights.data[i].specular);
 #if defined(SUBTRACTIVE_SHADOWS)
+			hvec3 directional_diffuse_before = diffuse_light;
+			vec3 directional_specular_before = vec3(direct_specular_light);
 			if (directional_subtractive) {
-				subtractive_accumulate(hvec3(directional_lights.data[i].color * directional_lights.data[i].energy), half(1.0), half(shadow), normal, hvec3(directional_lights.data[i].direction), albedo);
-				continue;
+				hvec3 direct;
+				float visible = subtractive_visibility(hvec3(directional_lights.data[i].color * directional_lights.data[i].energy), half(1.0), normal, hvec3(directional_lights.data[i].direction), albedo, int(directional_lights.data[i].shadowmask_channel), direct);
+				if (subtractive_exact_light) {
+					subtractive_light_exact += direct * (half(1.0) - half(shadow)) * half(visible);
+				} else {
+					subtractive_light += direct * (half(1.0) - half(shadow)) * half(visible);
+				}
+				if (subtractive_specular <= 0.0 || visible <= 0.001) {
+					continue;
+				}
+				directional_specular_amount *= half(visible * subtractive_specular);
 			}
 #endif
 
@@ -2831,7 +2876,7 @@ void fragment_shader(in SceneData scene_data) {
 #else
 					directional_lights.data[i].color * directional_lights.data[i].energy * tint,
 #endif
-					true, shadow, f0, roughness, metallic, directional_lights.data[i].specular, albedo, alpha, screen_uv, energy_compensation,
+					true, shadow, f0, roughness, metallic, directional_specular_amount, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 					backlight,
 #endif
@@ -2853,6 +2898,15 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 					diffuse_light,
 					direct_specular_light);
+#if defined(SUBTRACTIVE_SHADOWS)
+			if (directional_subtractive) {
+				diffuse_light = directional_diffuse_before;
+				if (!subtractive_exact_light) {
+					subtractive_specular_acc += hvec3(vec3(direct_specular_light) - directional_specular_before);
+					direct_specular_light = directional_specular_before;
+				}
+			}
+#endif
 		}
 #endif // USE_VERTEX_LIGHTING
 	}
@@ -2894,8 +2948,8 @@ void fragment_shader(in SceneData scene_data) {
 				subtractive_light_mode = false;
 				if (omni_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 #if defined(SUBTRACTIVE_SHADOWS)
-					if (omni_lights.data[light_index].shadow_opacity <= 0.001) {
-						continue; // Baked, no shadow map: nothing a dynamic object could change.
+					if (omni_lights.data[light_index].shadow_opacity <= 0.001 && subtractive_specular <= 0.0) {
+						continue; // Baked, no shadow map, no specular wanted: nothing to do at runtime.
 					}
 					subtractive_light_mode = true; // Baked light: only subtract what dynamic casters block.
 #else
@@ -2963,7 +3017,7 @@ void fragment_shader(in SceneData scene_data) {
 				subtractive_light_mode = false;
 				if (spot_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 #if defined(SUBTRACTIVE_SHADOWS)
-					if (spot_lights.data[light_index].shadow_opacity <= 0.001) {
+					if (spot_lights.data[light_index].shadow_opacity <= 0.001 && subtractive_specular <= 0.0) {
 						continue;
 					}
 					subtractive_light_mode = true;
@@ -3227,8 +3281,12 @@ void fragment_shader(in SceneData scene_data) {
 
 	// multiply by albedo
 #if defined(SUBTRACTIVE_SHADOWS)
-	// Dynamic objects' shadows under baked lights: take the blocked direct light out of the lightmap term.
-	ambient_light = max(ambient_light - vec3(subtractive_light) * albedo, vec3(0.0));
+	{
+		// bake visibility
+		float bake_visibility = clamp(subtractive_lightmap_luma / max(subtractive_expected_luma, 1e-5), 0.0, 1.0);
+		ambient_light = max(ambient_light - (vec3(subtractive_light) * bake_visibility + vec3(subtractive_light_exact)) * albedo, vec3(0.0));
+		direct_specular_light += vec3(subtractive_specular_acc) * bake_visibility;
+	}
 #endif
 
 	diffuse_light *= albedo; // ambient must be multiplied by albedo at the end

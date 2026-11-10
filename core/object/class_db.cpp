@@ -2037,6 +2037,7 @@ void ClassDB::register_extension_class(ObjectGDExtension *p_extension) {
 
 	c.gdtype = memnew(GDType(c.inherits_ptr->gdtype, p_extension->class_name));
 	c.gdtype->initialize();
+	c.gdtype->set_allow_inherited_overrides(true);
 	p_extension->gdtype = c.gdtype;
 
 	classes[p_extension->class_name] = c;

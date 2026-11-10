@@ -93,6 +93,8 @@ void ResourceImporterStreamedTexture::get_import_options(const String &p_path, L
 	r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "roughness/mode", PROPERTY_HINT_ENUM, "Detect,Disabled,Red,Green,Blue,Alpha,Gray"), 0));
 	r_options->push_back(ImportOption(PropertyInfo(Variant::STRING, "roughness/src_normal", PROPERTY_HINT_FILE, "*.bmp,*.dds,*.exr,*.jpeg,*.jpg,*.hdr,*.png,*.svg,*.tga,*.webp"), ""));
 
+	r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "process/size_limit", PROPERTY_HINT_RANGE, "0,16383,1"), 0));
+
 	r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "streaming/min_lod_override", PROPERTY_HINT_ENUM, "Settings,0,1,2,3,4,5,6,7,8,9,10,11,12,13"), 0));
 	r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "streaming/max_lod_override", PROPERTY_HINT_ENUM, "Settings,0,1,2,3,4,5,6,7,8,9,10,11,12,13"), 0));
 }
@@ -170,6 +172,30 @@ Error ResourceImporterStreamedTexture::import(ResourceUID::ID p_source_id, const
 			normal_image.instantiate();
 			if (ImageLoader::load_image(normal_map, normal_image) == OK) {
 				roughness_channel = Image::RoughnessChannel(roughness - 2);
+			}
+		}
+
+		//size jimbol limit
+		const int size_limit = p_options.has("process/size_limit") ? int(p_options["process/size_limit"]) : 0;
+		if (size_limit > 0 && (image->get_width() > size_limit || image->get_height() > size_limit)) {
+			if (image->is_compressed()) {
+				image->decompress();
+			}
+			if (image->has_mipmaps()) {
+				image->clear_mipmaps();
+			}
+			int new_width;
+			int new_height;
+			if (image->get_width() >= image->get_height()) {
+				new_width = size_limit;
+				new_height = MAX(1, image->get_height() * new_width / image->get_width());
+			} else {
+				new_height = size_limit;
+				new_width = MAX(1, image->get_width() * new_height / image->get_height());
+			}
+			image->resize(new_width, new_height, Image::INTERPOLATE_CUBIC);
+			if (force_normal) {
+				image->normalize();
 			}
 		}
 

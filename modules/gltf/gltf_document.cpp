@@ -1833,12 +1833,27 @@ Error GLTFDocument::_parse_meshes(Ref<GLTFState> p_state) {
 					ERR_PRINT("glTF import: Mesh " + itos(i) + " has invalid tangents.");
 					flags &= ~RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
 				} else {
+					int fixed = 0;
 					for (int vert = 0; vert < normals.size(); vert++) {
 						Vector3 tan = Vector3(tangents[vert * 4 + 0], tangents[vert * 4 + 1], tangents[vert * 4 + 2]);
-						if (std::abs(tan.dot(normals[vert])) > 0.0001) {
-							// Tangent is not perpendicular to the normal, so we can't use compression.
-							flags &= ~RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+						const Vector3 n = normals[vert];
+						const float d = tan.dot(n);
+						if (std::abs(d) > 0.0001) {
+							tan -= n * d;
+							if (tan.length_squared() < 1e-6) {
+								flags &= ~RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+								WARN_PRINT("glTF import: Mesh " + itos(i) + " has a tangent parallel to its normal so mesh compression disabled for it.");
+								break;
+							}
+							tan.normalize();
+							tangents.write[vert * 4 + 0] = tan.x;
+							tangents.write[vert * 4 + 1] = tan.y;
+							tangents.write[vert * 4 + 2] = tan.z;
+							fixed++;
 						}
+					}
+					if (fixed > 0) {
+						array[Mesh::ARRAY_TANGENT] = tangents;
 					}
 				}
 			}

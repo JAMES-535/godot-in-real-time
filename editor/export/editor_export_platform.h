@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/os/process_id.h"
+#include "core/templates/hash_map.h"
 #include "editor/export/editor_export_preset.h"
 
 class DirAccess;
@@ -94,6 +95,7 @@ public:
 		bool encrypted = false;
 		bool removal = false;
 		bool delta = false;
+		bool compressed = false;
 		Vector<uint8_t> md5;
 		CharString path_utf8;
 
@@ -110,6 +112,16 @@ public:
 		EditorProgress *ep = nullptr;
 		Vector<SharedObject> *so_files = nullptr;
 		bool use_sparse_pck = false;
+
+		// zstd level for file data
+		int compression_level = 0;
+		// files already stored
+		HashMap<String, SavedData> stored_by_content;
+		int compressed_count = 0;
+		int shared_count = 0;
+		uint64_t shared_bytes = 0;
+		uint64_t original_bytes = 0;
+		uint64_t stored_bytes = 0;
 	};
 
 	static bool _store_header(Ref<FileAccess> p_fd, bool p_enc, bool p_sparse, uint64_t &r_file_base_ofs, uint64_t &r_dir_base_ofs, const String &p_salt);
@@ -128,6 +140,7 @@ private:
 	Vector<String> patch_temp_dirs;
 
 	void _export_find_resources(EditorFileSystemDirectory *p_dir, HashSet<String> &p_paths);
+	void _export_find_non_orphan_resources(const Ref<EditorExportPreset> &p_preset, HashSet<String> &p_paths);
 	void _export_find_customized_resources(const Ref<EditorExportPreset> &p_preset, EditorFileSystemDirectory *p_dir, EditorExportPreset::FileExportMode p_mode, HashSet<String> &p_paths);
 	void _export_find_dependencies(const String &p_path, HashSet<String> &p_paths);
 

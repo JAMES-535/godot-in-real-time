@@ -2115,10 +2115,18 @@ void TextureStorage::texture_replace_compatible(RID p_texture, RID p_by_texture)
 
 	Vector<RID> proxies_to_update = tex->proxies;
 	Vector<RID> proxies_to_redirect = by_tex->proxies;
+	const String path = tex->path;
 
 	*tex = *by_tex;
 
 	tex->proxies = proxies_to_update; //restore proxies, so they can be updated
+	if (!path.is_empty()) {
+		// Keep the resource patg across replacements
+		tex->path = path;
+		if (tex->rd_texture.is_valid()) {
+			RD::get_singleton()->set_resource_name(tex->rd_texture, path);
+		}
+	}
 
 	if (tex->canvas_texture) {
 		tex->canvas_texture->diffuse = p_texture; //update
@@ -2163,6 +2171,9 @@ void TextureStorage::texture_set_path(RID p_texture, const String &p_path) {
 	ERR_FAIL_NULL(tex);
 
 	tex->path = p_path;
+	if (tex->rd_texture.is_valid() && !p_path.is_empty()) {
+		RD::get_singleton()->set_resource_name(tex->rd_texture, p_path);
+	}
 }
 
 String TextureStorage::texture_get_path(RID p_texture) const {

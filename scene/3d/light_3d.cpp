@@ -32,9 +32,11 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "scene/main/scene_tree.h"
+#include "scene/scene_string_names.h"
 #include "servers/rendering/rendering_server.h"
 
 void Light3D::set_param(Param p_param, real_t p_value) {
@@ -134,8 +136,40 @@ void Light3D::set_color(const Color &p_color) {
 		RS::get_singleton()->light_set_color(light, color);
 	}
 	// The gizmo color depends on the light color, so update it.
+#ifdef TOOLS_ENABLED
+	_update_gizmos_for_color();
+#endif
+}
+
+#ifdef TOOLS_ENABLED
+
+void Light3D::_update_gizmos_for_color() {
+	if (!is_inside_tree() || !Engine::get_singleton()->is_editor_hint()) {
+		return;
+	}
+	const uint64_t now = OS::get_singleton()->get_ticks_msec();
+	const uint64_t interval_msec = 250;
+	if (now - gizmo_color_update_msec >= interval_msec) {
+		gizmo_color_update_msec = now;
+		update_gizmos();
+		return;
+	}
+	if (!gizmo_color_update_pending) {
+		gizmo_color_update_pending = true;
+		Ref<SceneTreeTimer> timer = get_tree()->create_timer(double(interval_msec) / 1000.0, true, false, true);
+		timer->connect(SNAME("timeout"), callable_mp(this, &Light3D::_gizmo_color_timeout));
+	}
+}
+
+void Light3D::_gizmo_color_timeout() {
+	gizmo_color_update_pending = false;
+	if (!is_inside_tree()) {
+		return;
+	}
+	gizmo_color_update_msec = OS::get_singleton()->get_ticks_msec();
 	update_gizmos();
 }
+#endif
 
 Color Light3D::get_color() const {
 	return color;
@@ -209,6 +243,15 @@ Light3D::BakeMode Light3D::get_bake_mode() const {
 	return bake_mode;
 }
 
+void Light3D::set_shadowmask_channel(int p_channel) {
+	shadowmask_channel = p_channel;
+	RS::get_singleton()->light_set_shadowmask_channel(light, p_channel);
+}
+
+int Light3D::get_shadowmask_channel() const {
+	return shadowmask_channel;
+}
+
 void Light3D::set_projector(const Ref<Texture2D> &p_texture) {
 	projector = p_texture;
 	RID tex_id = projector.is_valid() ? projector->get_rid() : RID();
@@ -278,7 +321,9 @@ void Light3D::set_temperature(const float p_temperature) {
 
 	RS::get_singleton()->light_set_color(light, combined.linear_to_srgb());
 	// The gizmo color depends on the light color, so update it.
-	update_gizmos();
+#ifdef TOOLS_ENABLED
+	_update_gizmos_for_color();
+#endif
 }
 
 Color Light3D::get_correlated_color() const {
@@ -386,6 +431,8 @@ void Light3D::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_bake_mode", "bake_mode"), &Light3D::set_bake_mode);
 	ClassDB::bind_method(D_METHOD("get_bake_mode"), &Light3D::get_bake_mode);
+	ClassDB::bind_method(D_METHOD("set_shadowmask_channel", "channel"), &Light3D::set_shadowmask_channel);
+	ClassDB::bind_method(D_METHOD("get_shadowmask_channel"), &Light3D::get_shadowmask_channel);
 
 	ClassDB::bind_method(D_METHOD("set_projector", "projector"), &Light3D::set_projector);
 	ClassDB::bind_method(D_METHOD("get_projector"), &Light3D::get_projector);
@@ -409,6 +456,7 @@ void Light3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "light_negative"), "set_negative", "is_negative");
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "light_specular", PROPERTY_HINT_RANGE, "0,16,0.001,or_greater"), "set_param", "get_param", PARAM_SPECULAR);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "light_bake_mode", PROPERTY_HINT_ENUM, "Disabled,Static,Dynamic"), "set_bake_mode", "get_bake_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "light_shadowmask_channel", PROPERTY_HINT_RANGE, "-1,8,1"), "set_shadowmask_channel", "get_shadowmask_channel");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "light_cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_cull_mask", "get_cull_mask");
 
 	ADD_GROUP("Shadow", "shadow_");
@@ -491,6 +539,7 @@ Light3D::Light3D(RSE::LightType p_type) {
 	set_param(PARAM_VOLUMETRIC_FOG_ENERGY, 1);
 	set_param(PARAM_SPECULAR, 0.5);
 	set_param(PARAM_RANGE, 5);
+	RS::get_singleton()->light_set_distance_fade(light, distance_fade_enabled, distance_fade_begin, distance_fade_shadow, distance_fade_length);
 	set_param(PARAM_SIZE, 0);
 	set_param(PARAM_ATTENUATION, 1);
 	set_param(PARAM_SPOT_ANGLE, 45);

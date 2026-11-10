@@ -41,6 +41,20 @@ class RendererMeshStorage {
 public:
 	virtual ~RendererMeshStorage() {}
 
+	// Mesh codec hooks
+	typedef size_t (*EncodeVertexBufferFunc)(unsigned char *buffer, size_t buffer_size, const void *vertices, size_t vertex_count, size_t vertex_size);
+	typedef size_t (*EncodeVertexBufferBoundFunc)(size_t vertex_count, size_t vertex_size);
+	typedef int (*DecodeVertexBufferFunc)(void *destination, size_t vertex_count, size_t vertex_size, const unsigned char *buffer, size_t buffer_size);
+	typedef size_t (*EncodeIndexBufferFunc)(unsigned char *buffer, size_t buffer_size, const unsigned int *indices, size_t index_count);
+	typedef size_t (*EncodeIndexBufferBoundFunc)(size_t index_count, size_t vertex_count);
+	typedef int (*DecodeIndexBufferFunc)(void *destination, size_t index_count, size_t index_size, const unsigned char *buffer, size_t buffer_size);
+	static EncodeVertexBufferFunc encode_vertex_buffer_func;
+	static EncodeVertexBufferBoundFunc encode_vertex_buffer_bound_func;
+	static DecodeVertexBufferFunc decode_vertex_buffer_func;
+	static EncodeIndexBufferFunc encode_index_buffer_func;
+	static EncodeIndexBufferBoundFunc encode_index_buffer_bound_func;
+	static DecodeIndexBufferFunc decode_index_buffer_func;
+
 	/* MESH API */
 
 	virtual RID mesh_allocate() = 0;

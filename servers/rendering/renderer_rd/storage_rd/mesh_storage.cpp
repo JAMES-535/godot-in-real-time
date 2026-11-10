@@ -30,6 +30,9 @@
 
 #include "mesh_storage.h"
 
+#include "core/config/project_settings.h"
+#include "core/object/callable_mp.h"
+#include "core/os/os.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -44,6 +47,8 @@ MeshStorage *MeshStorage::get_singleton() {
 
 MeshStorage::MeshStorage() {
 	singleton = this;
+
+	_mesh_streaming_load_settings(true);
 
 	default_rd_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4);
 
@@ -379,7 +384,97 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	const BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 
-	if (new_surface.vertex_data.size()) {
+	s->vertex_padding = !(new_surface.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) && (new_surface.format & RSE::ARRAY_FORMAT_NORMAL) && !(new_surface.format & RSE::ARRAY_FORMAT_TANGENT);
+	s->index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
+	s->resident_vertex_count = new_surface.vertex_count;
+	if (new_surface.vertex_count > 0) {
+		uint32_t offsets[RSE::ARRAY_MAX];
+		uint32_t vertex_element_size = 0, normal_element_size = 0, attrib_element_size = 0, skin_element_size = 0;
+		RS::get_singleton()->mesh_surface_make_offsets_from_format(new_surface.format, new_surface.vertex_count, new_surface.index_count, offsets, vertex_element_size, normal_element_size, attrib_element_size, skin_element_size);
+		s->position_stride = vertex_element_size;
+		s->normal_stride = normal_element_size;
+		s->attribute_stride = attrib_element_size;
+	}
+
+	// Decide whether this surface is streamed
+	if (mesh_streaming.enabled && mesh->shadow_owners.is_empty() && new_surface.primitive == RSE::PRIMITIVE_TRIANGLES && new_surface.lods.size() > 0 && new_surface.index_count > 0 && !use_as_storage && !requested_storage_buffer && !(new_surface.format & RSE::ARRAY_FORMAT_BONES) && new_surface.vertex_count >= mesh_streaming.min_vertices && new_surface.vertex_data.size() > 0 && uint64_t(s->position_stride + s->normal_stride) * new_surface.vertex_count == uint64_t(new_surface.vertex_data.size()) && uint64_t(s->attribute_stride) * new_surface.vertex_count == uint64_t(new_surface.attribute_data.size())) {
+		s->lod_vertex_counts = memnew_arr(uint32_t, new_surface.lods.size());
+		for (int i = 0; i < new_surface.lods.size(); i++) {
+			uint32_t max_index = 0;
+			const Vector<uint8_t> &data = new_surface.lods[i].index_data;
+			if (s->index_16) {
+				const uint16_t *idx = (const uint16_t *)data.ptr();
+				for (uint32_t j = 0; j < uint32_t(data.size() / 2); j++) {
+					max_index = MAX(max_index, uint32_t(idx[j]));
+				}
+			} else {
+				const uint32_t *idx = (const uint32_t *)data.ptr();
+				for (uint32_t j = 0; j < uint32_t(data.size() / 4); j++) {
+					max_index = MAX(max_index, idx[j]);
+				}
+			}
+			s->lod_vertex_counts[i] = MIN(max_index + 1, new_surface.vertex_count);
+		}
+		const uint32_t coarsest = s->lod_vertex_counts[new_surface.lods.size() - 1];
+		const bool within_budget = mesh_streaming.ram_budget_bytes == 0 || mesh_streaming_ram_bytes <= mesh_streaming.ram_budget_bytes;
+		if (coarsest * 2 < new_surface.vertex_count && within_budget) {
+			s->streamed = true;
+			// RAM copy
+			const uint8_t *vd = new_surface.vertex_data.ptr();
+			s->cpu_positions_encoded = _mesh_streaming_store_vertex_block(vd, new_surface.vertex_count, s->position_stride, s->cpu_positions);
+			s->cpu_normals_encoded = _mesh_streaming_store_vertex_block(vd + uint64_t(new_surface.vertex_count) * s->position_stride, new_surface.vertex_count, s->normal_stride, s->cpu_normals);
+			s->cpu_attributes_encoded = _mesh_streaming_store_vertex_block(new_surface.attribute_data.ptr(), new_surface.vertex_count, s->attribute_stride, s->cpu_attributes);
+			s->cpu_index_encoded = _mesh_streaming_store_index_block(new_surface.index_data, new_surface.index_count, s->index_16, s->cpu_index);
+			s->cpu_lod_index.resize(new_surface.lods.size());
+			s->cpu_lod_index_encoded.resize(new_surface.lods.size());
+			s->cpu_any_lod_encoded = false;
+			for (int i = 0; i < new_surface.lods.size(); i++) {
+				const uint32_t lod_indices = new_surface.lods[i].index_data.size() / (s->index_16 ? 2 : 4);
+				const bool enc = _mesh_streaming_store_index_block(new_surface.lods[i].index_data, lod_indices, s->index_16, s->cpu_lod_index.write[i]);
+				s->cpu_lod_index_encoded.write[i] = enc;
+				s->cpu_any_lod_encoded = s->cpu_any_lod_encoded || enc;
+			}
+			s->cpu_bytes = uint64_t(s->cpu_positions.size()) + s->cpu_normals.size() + s->cpu_attributes.size() + s->cpu_index.size();
+			for (int i = 0; i < s->cpu_lod_index.size(); i++) {
+				s->cpu_bytes += s->cpu_lod_index[i].size();
+			}
+		} else {
+			memdelete_arr(s->lod_vertex_counts);
+			s->lod_vertex_counts = nullptr;
+		}
+	}
+
+	if (s->streamed) {
+		// Only the lowest LOD goes to the GPU now
+		s->vertex_count = new_surface.vertex_count;
+		s->index_count = new_surface.index_count;
+		s->lods = memnew_arr(Mesh::Surface::LOD, new_surface.lods.size());
+		s->lod_count = new_surface.lods.size();
+		for (int i = 0; i < new_surface.lods.size(); i++) {
+			s->lods[i].edge_length = new_surface.lods[i].edge_length;
+			s->lods[i].index_count = new_surface.lods[i].index_data.size() / (s->index_16 ? 2 : 4);
+		}
+		// Nothing resident yet
+		s->resident_lod = UINT32_MAX;
+		{
+			// The initial upload comes straight from the surface data
+			MeshStreamingRaw raw;
+			const uint64_t pos_bytes = uint64_t(new_surface.vertex_count) * s->position_stride;
+			raw.positions = new_surface.vertex_data.slice(0, pos_bytes);
+			raw.normals = new_surface.vertex_data.slice(pos_bytes);
+			raw.attributes = new_surface.attribute_data;
+			raw.index = new_surface.index_data;
+			raw.lod_index.resize(new_surface.lods.size());
+			for (int i = 0; i < new_surface.lods.size(); i++) {
+				raw.lod_index.write[i] = new_surface.lods[i].index_data;
+			}
+			MutexLock lock(streamed_surfaces_mutex);
+			mesh_streaming_full_bytes += _mesh_surface_resident_bytes(s, 0);
+			mesh_streaming_ram_bytes += s->cpu_bytes;
+			_mesh_surface_set_resident_lod(s, s->lod_count, &raw);
+			streamed_surfaces.push_back(s);
+		}
+	} else if (new_surface.vertex_data.size()) {
 		// If we have an uncompressed surface that contains normals, but not tangents, we need to differentiate the array
 		// from a compressed array in the shader. To do so, we allow the normal to read 4 components out of the buffer
 		// But only give it 2 components per normal. So essentially, each vertex reads the next normal in normal.zw.
@@ -399,7 +494,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 		}
 	}
 
-	if (new_surface.attribute_data.size()) {
+	if (new_surface.attribute_data.size() && !s->streamed) {
 		s->attribute_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.attribute_data.size(), new_surface.attribute_data, requested_storage_flag);
 		s->attribute_buffer_size = new_surface.attribute_data.size();
 	}
@@ -414,7 +509,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 		mesh->has_bone_weights = true;
 	}
 
-	if (new_surface.index_count) {
+	if (new_surface.index_count && !s->streamed) {
 		bool is_index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
 
 		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag);
@@ -500,6 +595,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->surfaces = (Mesh::Surface **)memrealloc(mesh->surfaces, sizeof(Mesh::Surface *) * (mesh->surface_count + 1));
 	mesh->surfaces[mesh->surface_count] = s;
 	mesh->surface_count++;
+	_mesh_surface_set_debug_name(mesh, mesh->surface_count - 1);
 
 	for (MeshInstance *mi : mesh->instances) {
 		_mesh_instance_add_surface(mi, mesh, mesh->surface_count - 1);
@@ -538,7 +634,9 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 
 	if (s.lod_count) {
 		for (uint32_t j = 0; j < s.lod_count; j++) {
-			RD::get_singleton()->free_rid(s.lods[j].index_buffer);
+			if (s.lods[j].index_buffer.is_valid()) {
+				RD::get_singleton()->free_rid(s.lods[j].index_buffer);
+			}
 		}
 		memdelete_arr(s.lods);
 	}
@@ -547,7 +645,598 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 		RD::get_singleton()->free_rid(s.blend_shape_buffer);
 	}
 
+	if (s.streamed) {
+		_mesh_surface_cancel_pending(&s);
+		MutexLock lock(streamed_surfaces_mutex);
+		streamed_surfaces.erase(&s);
+		mesh_streaming_resident_bytes -= _mesh_surface_resident_bytes(&s, s.resident_lod);
+		mesh_streaming_full_bytes -= _mesh_surface_resident_bytes(&s, 0);
+		mesh_streaming_ram_bytes -= s.cpu_bytes;
+	}
+	if (s.lod_vertex_counts) {
+		memdelete_arr(s.lod_vertex_counts);
+	}
+
 	memdelete(p_mesh->surfaces[p_surface]);
+}
+
+// mesh streaming
+void MeshStorage::_mesh_streaming_load_settings(bool p_initial) {
+	if (p_initial) {
+		// Meshes with LODs are uploaded at their lowest LOD only
+		mesh_streaming.enabled = GLOBAL_DEF_RST("rendering/mesh_streaming/enabled", false);
+		mesh_streaming.compress = GLOBAL_DEF_RST(PropertyInfo(Variant::BOOL, "rendering/mesh_streaming/compress_ram_copies"), true);
+		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/mesh_streaming/min_vertices", PROPERTY_HINT_RANGE, "0,65536,1"), 1024);
+		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/mesh_streaming/max_ops_per_frame", PROPERTY_HINT_RANGE, "1,256,1"), 16);
+		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/mesh_streaming/max_mb_per_frame", PROPERTY_HINT_RANGE, "1,1024,1,suffix:MB"), 32);
+		GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/mesh_streaming/release_after_seconds", PROPERTY_HINT_RANGE, "0,600,0.5,suffix:s"), 10.0);
+		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/mesh_streaming/ram_budget_mb", PROPERTY_HINT_RANGE, "0,16384,1,suffix:MB"), 2048);
+		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/mesh_streaming/vram_budget_mb", PROPERTY_HINT_RANGE, "0,65536,1,suffix:MB"), 0);
+	}
+	mesh_streaming.min_vertices = GLOBAL_GET("rendering/mesh_streaming/min_vertices");
+	mesh_streaming.max_ops_per_frame = MAX(1, int(GLOBAL_GET("rendering/mesh_streaming/max_ops_per_frame")));
+	mesh_streaming.max_bytes_per_frame = uint64_t(MAX(1, int(GLOBAL_GET("rendering/mesh_streaming/max_mb_per_frame")))) * 1024 * 1024;
+	mesh_streaming.release_after_msec = uint64_t(double(GLOBAL_GET("rendering/mesh_streaming/release_after_seconds")) * 1000.0);
+	mesh_streaming.ram_budget_bytes = uint64_t(int(GLOBAL_GET("rendering/mesh_streaming/ram_budget_mb"))) * 1024 * 1024;
+	mesh_streaming.vram_budget_bytes = uint64_t(int(GLOBAL_GET("rendering/mesh_streaming/vram_budget_mb"))) * 1024 * 1024;
+}
+
+
+// Vertex blocks are stored with meshoptimizers vertex codec when it is available
+bool MeshStorage::_mesh_streaming_store_vertex_block(const uint8_t *p_src, uint32_t p_count, uint32_t p_stride, Vector<uint8_t> &r_dst) const {
+	if (p_count == 0 || p_stride == 0) {
+		r_dst = Vector<uint8_t>();
+		return false;
+	}
+	if (mesh_streaming.compress && encode_vertex_buffer_func && encode_vertex_buffer_bound_func && decode_vertex_buffer_func && p_stride % 4 == 0 && p_stride <= 256) {
+		Vector<uint8_t> enc;
+		enc.resize(encode_vertex_buffer_bound_func(p_count, p_stride));
+		size_t size = encode_vertex_buffer_func(enc.ptrw(), enc.size(), p_src, p_count, p_stride);
+		if (size > 0 && size < uint64_t(p_count) * p_stride) {
+			enc.resize(size);
+			r_dst = enc;
+			return true;
+		}
+	}
+	r_dst.resize(uint64_t(p_count) * p_stride);
+	memcpy(r_dst.ptrw(), p_src, r_dst.size());
+	return false;
+}
+
+bool MeshStorage::_mesh_streaming_store_index_block(const Vector<uint8_t> &p_src, uint32_t p_index_count, bool p_index_16, Vector<uint8_t> &r_dst) const {
+	if (mesh_streaming.compress && encode_index_buffer_func && encode_index_buffer_bound_func && decode_index_buffer_func && p_index_count > 0 && p_index_count % 3 == 0) {
+		// The encoder wants 32bit indices
+		Vector<uint32_t> idx32;
+		idx32.resize(p_index_count);
+		if (p_index_16) {
+			const uint16_t *src = (const uint16_t *)p_src.ptr();
+			for (uint32_t i = 0; i < p_index_count; i++) {
+				idx32.write[i] = src[i];
+			}
+		} else {
+			memcpy(idx32.ptrw(), p_src.ptr(), uint64_t(p_index_count) * 4);
+		}
+		uint32_t max_index = 0;
+		for (uint32_t i = 0; i < p_index_count; i++) {
+			max_index = MAX(max_index, idx32[i]);
+		}
+		Vector<uint8_t> enc;
+		enc.resize(encode_index_buffer_bound_func(p_index_count, uint64_t(max_index) + 1));
+		size_t size = encode_index_buffer_func(enc.ptrw(), enc.size(), idx32.ptr(), p_index_count);
+		if (size > 0 && size < uint64_t(p_src.size())) {
+			enc.resize(size);
+			r_dst = enc;
+			return true;
+		}
+	}
+	r_dst = p_src;
+	return false;
+}
+
+// Decodes or copies a stored vertex block back to raw
+bool MeshStorage::_mesh_streaming_load_vertex_block(const Vector<uint8_t> &p_stored, bool p_encoded, uint32_t p_count, uint32_t p_stride, Vector<uint8_t> &r_raw) {
+	if (p_count == 0 || p_stride == 0) {
+		r_raw = Vector<uint8_t>();
+		return true;
+	}
+	if (!p_encoded) {
+		r_raw = p_stored;
+		return true;
+	}
+	r_raw.resize(uint64_t(p_count) * p_stride);
+	return decode_vertex_buffer_func(r_raw.ptrw(), p_count, p_stride, p_stored.ptr(), p_stored.size()) == 0;
+}
+
+bool MeshStorage::_mesh_streaming_load_index_block(const Vector<uint8_t> &p_stored, bool p_encoded, uint32_t p_index_count, bool p_index_16, Vector<uint8_t> &r_raw) {
+	if (!p_encoded) {
+		r_raw = p_stored;
+		return true;
+	}
+	const uint32_t isize = p_index_16 ? 2 : 4;
+	r_raw.resize(uint64_t(p_index_count) * isize);
+	return decode_index_buffer_func(r_raw.ptrw(), p_index_count, isize, p_stored.ptr(), p_stored.size()) == 0;
+}
+
+// Full raw copy of a streamed surface
+bool MeshStorage::_mesh_surface_load_raw(const Mesh::Surface *s, MeshStreamingRaw &r_raw) const {
+	bool ok = _mesh_streaming_load_vertex_block(s->cpu_positions, s->cpu_positions_encoded, s->vertex_count, s->position_stride, r_raw.positions);
+	ok = ok && _mesh_streaming_load_vertex_block(s->cpu_normals, s->cpu_normals_encoded, s->vertex_count, s->normal_stride, r_raw.normals);
+	ok = ok && _mesh_streaming_load_vertex_block(s->cpu_attributes, s->cpu_attributes_encoded, s->vertex_count, s->attribute_stride, r_raw.attributes);
+	ok = ok && _mesh_streaming_load_index_block(s->cpu_index, s->cpu_index_encoded, s->index_count, s->index_16, r_raw.index);
+	r_raw.lod_index.resize(s->lod_count);
+	for (uint32_t i = 0; i < s->lod_count && ok; i++) {
+		ok = _mesh_streaming_load_index_block(s->cpu_lod_index[i], s->cpu_lod_index_encoded[i], s->lods[i].index_count, s->index_16, r_raw.lod_index.write[i]);
+	}
+	return ok;
+}
+
+uint64_t MeshStorage::_mesh_surface_resident_bytes(const Mesh::Surface *s, uint32_t p_lod) const {
+	if (p_lod == UINT32_MAX) {
+		return 0;
+	}
+	const uint32_t isize = s->index_16 ? 2 : 4;
+	const uint32_t vertices = p_lod == 0 ? s->vertex_count : s->lod_vertex_counts[p_lod - 1];
+	uint64_t bytes = uint64_t(vertices) * (s->position_stride + s->normal_stride + s->attribute_stride);
+	if (p_lod == 0) {
+		bytes += uint64_t(s->index_count) * isize;
+	}
+	for (uint32_t i = (p_lod == 0 ? 0 : p_lod - 1); i < s->lod_count; i++) {
+		bytes += uint64_t(s->lods[i].index_count) * isize;
+	}
+	return bytes;
+}
+
+void MeshStorage::_mesh_surface_free_vertex_arrays(Mesh::Surface *s) {
+	s->version_lock.lock();
+	if (s->versions) {
+		memfree(s->versions);
+		s->versions = nullptr;
+	}
+	s->version_count = 0;
+	s->version_lock.unlock();
+}
+
+void MeshStorage::_mesh_streaming_free_rid(RID p_rid, const Mesh::Surface *s, const char *p_what) {
+	if (p_rid.is_null()) {
+		return;
+	}
+	if (RS::get_singleton()->is_on_render_thread()) {
+		RD::get_singleton()->free_rid(p_rid);
+		return;
+	}
+	WARN_PRINT_ONCE(vformat("Mesh streaming: %s of %s replaced off the render thread (resident LOD %d of %d), the free was deferred. Please report.",
+			p_what, s->debug_name.is_empty() ? String("a surface") : s->debug_name, int(s->resident_lod), int(s->lod_count)));
+	RS::get_singleton()->call_on_render_thread(callable_mp(RD::get_singleton(), &RD::free_rid).bind(p_rid));
+}
+
+uint64_t MeshStorage::_mesh_surface_set_resident_lod(Mesh::Surface *s, uint32_t p_lod, const MeshStreamingRaw *p_raw) {
+	ERR_FAIL_COND_V(!s->streamed, 0);
+	p_lod = MIN(p_lod, s->lod_count);
+	if (p_lod == s->resident_lod) {
+		return 0;
+	}
+	const bool had = s->resident_lod != UINT32_MAX;
+	const int old_lod = had ? int(s->resident_lod) : -1;
+	if (had) {
+		mesh_streaming_resident_bytes -= _mesh_surface_resident_bytes(s, s->resident_lod);
+	}
+
+	uint64_t uploaded = 0;
+	const uint32_t vertices = p_lod == 0 ? s->vertex_count : s->lod_vertex_counts[p_lod - 1];
+	const uint32_t old_vertices = (!had) ? 0 : (s->resident_lod == 0 ? s->vertex_count : s->lod_vertex_counts[s->resident_lod - 1]);
+	RD *rd = RD::get_singleton();
+
+	if (vertices != old_vertices) {
+		// Vertex prefix changed
+		const uint32_t keep = MIN(vertices, old_vertices);
+		const bool incremental = keep > 0 && RS::get_singleton()->is_on_render_thread();
+		ERR_FAIL_COND_V_MSG(vertices > keep && p_raw == nullptr, 0, "Mesh streaming: upload without source data.");
+		ERR_FAIL_COND_V_MSG(!incremental && p_raw == nullptr, 0, "Mesh streaming: upload without source data.");
+		{
+			const uint64_t pos_size = uint64_t(vertices) * s->position_stride;
+			const uint64_t nrm_size = uint64_t(vertices) * s->normal_stride;
+			const uint64_t size = pos_size + nrm_size + (s->vertex_padding ? sizeof(uint16_t) * 2 : 0);
+			RID new_buffer;
+			if (incremental) {
+				new_buffer = rd->vertex_buffer_create(size);
+				rd->buffer_copy(s->vertex_buffer, new_buffer, 0, 0, keep * s->position_stride);
+				if (s->normal_stride > 0) {
+					rd->buffer_copy(s->vertex_buffer, new_buffer, old_vertices * s->position_stride, pos_size, keep * s->normal_stride);
+				}
+				if (vertices > keep) {
+					const uint64_t new_pos = uint64_t(vertices - keep) * s->position_stride;
+					rd->buffer_update(new_buffer, keep * s->position_stride, new_pos, p_raw->positions.ptr() + uint64_t(keep) * s->position_stride);
+					uploaded += new_pos;
+					if (s->normal_stride > 0) {
+						const uint64_t new_nrm = uint64_t(vertices - keep) * s->normal_stride;
+						rd->buffer_update(new_buffer, pos_size + uint64_t(keep) * s->normal_stride, new_nrm, p_raw->normals.ptr() + uint64_t(keep) * s->normal_stride);
+						uploaded += new_nrm;
+					}
+				}
+			} else {
+				Vector<uint8_t> data;
+				data.resize_initialized(size);
+				memcpy(data.ptrw(), p_raw->positions.ptr(), pos_size);
+				if (nrm_size > 0) {
+					memcpy(data.ptrw() + pos_size, p_raw->normals.ptr(), nrm_size);
+				}
+				new_buffer = rd->vertex_buffer_create(size, data);
+				uploaded += size;
+			}
+			_mesh_streaming_free_rid(s->vertex_buffer, s, "vertex buffer");
+			s->vertex_buffer = new_buffer;
+			s->vertex_buffer_size = size;
+		}
+		if (s->attribute_stride > 0) {
+			const uint64_t size = uint64_t(vertices) * s->attribute_stride;
+			RID new_buffer;
+			if (incremental) {
+				new_buffer = rd->vertex_buffer_create(size);
+				rd->buffer_copy(s->attribute_buffer, new_buffer, 0, 0, keep * s->attribute_stride);
+				if (vertices > keep) {
+					const uint64_t new_attr = uint64_t(vertices - keep) * s->attribute_stride;
+					rd->buffer_update(new_buffer, keep * s->attribute_stride, new_attr, p_raw->attributes.ptr() + uint64_t(keep) * s->attribute_stride);
+					uploaded += new_attr;
+				}
+			} else {
+				new_buffer = rd->vertex_buffer_create(size, p_raw->attributes.slice(0, size));
+				uploaded += size;
+			}
+			_mesh_streaming_free_rid(s->attribute_buffer, s, "attribute buffer");
+			s->attribute_buffer = new_buffer;
+			s->attribute_buffer_size = size;
+		}
+		_mesh_surface_free_vertex_arrays(s); // The old arrays died with the old buffers :[
+		s->resident_vertex_count = vertices;
+	}
+
+	const RD::IndexBufferFormat index_format = s->index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32;
+	const uint32_t isize = s->index_16 ? 2 : 4;
+
+	// Full index buffer: resident only at LOD 0.
+	if (p_lod == 0 && s->index_buffer.is_null()) {
+		ERR_FAIL_COND_V_MSG(p_raw == nullptr || p_raw->index.size() != int64_t(uint64_t(s->index_count) * isize), 0, "Mesh streaming: missing index data.");
+		s->index_buffer = rd->index_buffer_create(s->index_count, index_format, p_raw->index);
+		s->index_buffer_size = p_raw->index.size();
+		s->index_array = rd->index_array_create(s->index_buffer, 0, s->index_count);
+		uploaded += s->index_buffer_size;
+	} else if (p_lod != 0 && s->index_buffer.is_valid()) {
+		_mesh_streaming_free_rid(s->index_buffer, s, "index buffer"); // Frees the index array with it
+		s->index_buffer = RID();
+		s->index_array = RID();
+		s->index_buffer_size = 0;
+	}
+
+	// LOD index buffers
+	for (uint32_t i = 0; i < s->lod_count; i++) {
+		const bool want = (i + 1) >= p_lod;
+		Mesh::Surface::LOD &lod = s->lods[i];
+		if (want && lod.index_buffer.is_null()) {
+			ERR_FAIL_COND_V_MSG(p_raw == nullptr || i >= uint32_t(p_raw->lod_index.size()) || p_raw->lod_index[i].size() != int64_t(uint64_t(lod.index_count) * isize), 0, "Mesh streaming: missing LOD index data.");
+			lod.index_buffer = rd->index_buffer_create(lod.index_count, index_format, p_raw->lod_index[i]);
+			lod.index_buffer_size = p_raw->lod_index[i].size();
+			lod.index_array = rd->index_array_create(lod.index_buffer, 0, lod.index_count);
+			uploaded += lod.index_buffer_size;
+		} else if (!want && lod.index_buffer.is_valid()) {
+			_mesh_streaming_free_rid(lod.index_buffer, s, "LOD index buffer");
+			lod.index_buffer = RID();
+			lod.index_array = RID();
+			lod.index_buffer_size = 0;
+		}
+	}
+
+	s->resident_lod = p_lod;
+	mesh_streaming_resident_bytes += _mesh_surface_resident_bytes(s, p_lod);
+	print_verbose(vformat("Mesh streaming: %s LOD %d -> %d (%d of %d vertices, %d bytes uploaded)", s->debug_name.is_empty() ? String("surface") : s->debug_name, old_lod, p_lod, vertices, s->vertex_count, uploaded));
+
+	if (!s->debug_name.is_empty()) {
+		if (s->vertex_buffer.is_valid()) {
+			rd->set_resource_name(s->vertex_buffer, s->debug_name + " (vertices)");
+		}
+		if (s->attribute_buffer.is_valid()) {
+			rd->set_resource_name(s->attribute_buffer, s->debug_name + " (attributes)");
+		}
+		if (s->index_buffer.is_valid()) {
+			rd->set_resource_name(s->index_buffer, s->debug_name + " (indices)");
+		}
+	}
+	return uploaded;
+}
+
+void MeshStorage::_mesh_surface_cancel_pending(Mesh::Surface *s) {
+	if (s->pending == nullptr) {
+		return;
+	}
+	PendingDecode *p = s->pending;
+	s->pending = nullptr;
+	p->s = nullptr;
+	if (p->task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(p->task)) {
+		orphaned_decodes.push_back(p);
+		return;
+	}
+	if (p->task != WorkerThreadPool::INVALID_TASK_ID) {
+		WorkerThreadPool::get_singleton()->wait_for_task_completion(p->task); // Completed
+	}
+	memdelete(p);
+}
+
+void MeshStorage::_mesh_streaming_reap_orphans() {
+	for (uint32_t i = 0; i < orphaned_decodes.size();) {
+		PendingDecode *p = orphaned_decodes[i];
+		if (!WorkerThreadPool::get_singleton()->is_task_completed(p->task)) {
+			i++;
+			continue;
+		}
+		WorkerThreadPool::get_singleton()->wait_for_task_completion(p->task);
+		memdelete(p);
+		orphaned_decodes.remove_at_unordered(i);
+	}
+}
+
+// Makes the surface fully resident for good and drops the RAM copy
+void MeshStorage::_mesh_surface_unstream(RID p_mesh, Mesh::Surface *s) {
+	if (!s->streamed) {
+		return;
+	}
+	if (!RS::get_singleton()->is_on_render_thread()) {
+		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+		ERR_FAIL_NULL(mesh);
+		for (uint32_t i = 0; i < mesh->surface_count; i++) {
+			if (mesh->surfaces[i] == s) {
+				WARN_PRINT_ONCE(vformat("Mesh streaming: unstream of %s requested off the render thread. Please report.", s->debug_name.is_empty() ? String("a surface") : s->debug_name));
+				RS::get_singleton()->call_on_render_thread(callable_mp_static(&MeshStorage::_mesh_surface_unstream_deferred).bind(p_mesh, int(i)));
+				return;
+			}
+		}
+		ERR_FAIL_MSG("Mesh streaming: surface not found in its mesh.");
+	}
+	_mesh_surface_cancel_pending(s);
+	if (s->resident_lod != 0) {
+		MeshStreamingRaw raw;
+		if (_mesh_surface_load_raw(s, raw)) {
+			_mesh_surface_set_resident_lod(s, 0, &raw);
+		} else {
+			ERR_PRINT("Mesh streaming: could not decode a surface to unstream it");
+		}
+	}
+	{
+		MutexLock lock(streamed_surfaces_mutex);
+		streamed_surfaces.erase(s);
+		mesh_streaming_resident_bytes -= _mesh_surface_resident_bytes(s, s->resident_lod);
+		mesh_streaming_full_bytes -= _mesh_surface_resident_bytes(s, 0);
+		mesh_streaming_ram_bytes -= s->cpu_bytes;
+	}
+	s->streamed = false;
+	s->cpu_bytes = 0;
+	s->cpu_positions = Vector<uint8_t>();
+	s->cpu_normals = Vector<uint8_t>();
+	s->cpu_attributes = Vector<uint8_t>();
+	s->cpu_index = Vector<uint8_t>();
+	s->cpu_lod_index.clear();
+	s->cpu_lod_index_encoded.clear();
+}
+
+void MeshStorage::_mesh_surface_unstream_deferred(RID p_mesh, int p_surface) {
+	MeshStorage *ms = get_singleton();
+	Mesh *mesh = ms->mesh_owner.get_or_null(p_mesh);
+	if (mesh == nullptr || uint32_t(p_surface) >= mesh->surface_count) {
+		return;
+	}
+	ms->_mesh_surface_unstream(p_mesh, mesh->surfaces[p_surface]);
+}
+
+void MeshStorage::_mesh_streaming_decode_task(void *p_user) {
+	PendingDecode *p = static_cast<PendingDecode *>(p_user);
+	bool ok = _mesh_streaming_load_vertex_block(p->cpu_positions, p->cpu_positions_encoded, p->vertex_count, p->position_stride, p->raw.positions);
+	ok = ok && _mesh_streaming_load_vertex_block(p->cpu_normals, p->cpu_normals_encoded, p->vertex_count, p->normal_stride, p->raw.normals);
+	ok = ok && _mesh_streaming_load_vertex_block(p->cpu_attributes, p->cpu_attributes_encoded, p->vertex_count, p->attribute_stride, p->raw.attributes);
+	if (ok && p->lod == 0) {
+		ok = _mesh_streaming_load_index_block(p->cpu_index, p->cpu_index_encoded, p->index_count, p->index_16, p->raw.index);
+	}
+	p->raw.lod_index.resize(p->lod_count);
+	for (uint32_t i = 0; i < p->lod_count && ok; i++) {
+		if (i + 1 >= p->lod) {
+			ok = _mesh_streaming_load_index_block(p->cpu_lod_index[i], p->cpu_lod_index_encoded[i], p->lod_index_counts[i], p->index_16, p->raw.lod_index.write[i]);
+		}
+	}
+	p->ok = ok;
+}
+
+void MeshStorage::mesh_streaming_make_resident(RID p_mesh) {
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	ERR_FAIL_NULL(mesh);
+	ERR_FAIL_COND_MSG(!RS::get_singleton()->is_on_render_thread(), "Mesh streaming: mesh_streaming_make_resident() must be called from the render thread.");
+	MutexLock lock(streamed_surfaces_mutex);
+	const uint64_t now = OS::get_singleton()->get_ticks_msec();
+	for (uint32_t i = 0; i < mesh->surface_count; i++) {
+		Mesh::Surface *s = mesh->surfaces[i];
+		if (!s->streamed || s->resident_lod == 0) {
+			continue;
+		}
+		_mesh_surface_cancel_pending(s);
+		MeshStreamingRaw raw;
+		if (!_mesh_surface_load_raw(s, raw)) {
+			ERR_PRINT(vformat("Mesh streaming: could not decode %s to make it resident.", s->debug_name.is_empty() ? String("a surface") : s->debug_name));
+			continue;
+		}
+		_mesh_surface_set_resident_lod(s, 0, &raw);
+		s->target_lod = 0;
+		s->last_wanted_msec = now;
+	}
+}
+
+void MeshStorage::mesh_streaming_update() {
+	if (!mesh_streaming.enabled) {
+		return;
+	}
+	MutexLock lock(streamed_surfaces_mutex);
+	_mesh_streaming_reap_orphans();
+
+	{
+		const uint64_t t = OS::get_singleton()->get_ticks_msec();
+		if (t - mesh_streaming_settings_checked_msec >= 1000) {
+			mesh_streaming_settings_checked_msec = t;
+			_mesh_streaming_load_settings(false);
+		}
+	}
+
+	struct Change {
+		Mesh::Surface *s;
+		uint32_t lod;
+		bool operator<(const Change &o) const { return lod < o.lod; }
+	};
+	struct Candidate {
+		Mesh::Surface *s;
+		uint64_t key;
+		bool operator<(const Candidate &o) const { return key < o.key; }
+	};
+	thread_local LocalVector<Change> upgrades;
+	thread_local LocalVector<Change> releases;
+	thread_local LocalVector<Candidate> candidates;
+	upgrades.clear();
+	releases.clear();
+	candidates.clear();
+
+	const uint64_t now = OS::get_singleton()->get_ticks_msec();
+
+	// Pass 1
+	uint64_t desired_bytes = 0;
+	for (Mesh::Surface *s : streamed_surfaces) {
+		const uint32_t wanted = s->wanted_lod.exchange(UINT32_MAX, std::memory_order_relaxed);
+		uint32_t target;
+		if (wanted <= s->resident_lod) {
+			s->last_wanted_msec = now;
+			target = wanted;
+		} else {
+			const bool expired = mesh_streaming.release_after_msec > 0 && now - s->last_wanted_msec >= mesh_streaming.release_after_msec;
+			target = expired ? (wanted == UINT32_MAX ? s->lod_count : wanted) : s->resident_lod;
+		}
+		s->target_lod = target;
+		s->drawn_this_frame = wanted != UINT32_MAX;
+		desired_bytes += _mesh_surface_resident_bytes(s, target);
+	}
+
+	// Pass 2
+	if (mesh_streaming.vram_budget_bytes > 0 && desired_bytes > mesh_streaming.vram_budget_bytes + mesh_streaming.vram_budget_bytes / 20) {
+		const uint64_t budget_low = mesh_streaming.vram_budget_bytes - mesh_streaming.vram_budget_bytes / 20;
+		for (Mesh::Surface *s : streamed_surfaces) {
+			if (s->target_lod < s->lod_count) {
+				// Drawn surfaces sort after every idle one
+				uint64_t key = s->drawn_this_frame ? (uint64_t(1) << 62) + (uint64_t(1) << 61) - MIN(_mesh_surface_resident_bytes(s, s->target_lod), uint64_t(1) << 60) : s->last_wanted_msec;
+				candidates.push_back({ s, key });
+			}
+		}
+		candidates.sort();
+		bool reduced = true;
+		while (desired_bytes > budget_low && reduced) {
+			reduced = false;
+			for (const Candidate &c : candidates) {
+				if (c.s->target_lod >= c.s->lod_count) {
+					continue;
+				}
+				desired_bytes -= _mesh_surface_resident_bytes(c.s, c.s->target_lod);
+				c.s->target_lod++;
+				desired_bytes += _mesh_surface_resident_bytes(c.s, c.s->target_lod);
+				reduced = true;
+				if (desired_bytes <= budget_low) {
+					break;
+				}
+			}
+		}
+	}
+
+	// Pass 3
+	for (Mesh::Surface *s : streamed_surfaces) {
+		if (s->target_lod < s->resident_lod) {
+			upgrades.push_back({ s, s->target_lod });
+		} else if (s->target_lod > s->resident_lod) {
+			releases.push_back({ s, s->target_lod });
+		}
+	}
+	if (upgrades.is_empty() && releases.is_empty()) {
+		return;
+	}
+	upgrades.sort();
+
+	uint32_t ops = 0;
+	uint64_t bytes = 0;
+	for (const Change &r : releases) {
+		if (ops >= mesh_streaming.max_ops_per_frame) {
+			break;
+		}
+		if (r.s->pending != nullptr) {
+			continue; // An upgrade is being decoded
+		}
+		_mesh_surface_set_resident_lod(r.s, r.lod, nullptr);
+		ops++;
+	}
+	uint32_t decodes_in_flight = 0;
+	for (const Change &u : upgrades) {
+		if (ops >= mesh_streaming.max_ops_per_frame || bytes >= mesh_streaming.max_bytes_per_frame) {
+			break;
+		}
+		Mesh::Surface *s = u.s;
+		const bool compressed = s->cpu_positions_encoded || s->cpu_normals_encoded || s->cpu_attributes_encoded || s->cpu_index_encoded || s->cpu_any_lod_encoded;
+		if (!compressed) {
+			MeshStreamingRaw raw;
+			raw.positions = s->cpu_positions;
+			raw.normals = s->cpu_normals;
+			raw.attributes = s->cpu_attributes;
+			raw.index = s->cpu_index;
+			raw.lod_index = s->cpu_lod_index;
+			bytes += _mesh_surface_set_resident_lod(s, u.lod, &raw);
+			ops++;
+			continue;
+		}
+		if (s->pending == nullptr) {
+			if (decodes_in_flight >= mesh_streaming.max_ops_per_frame) {
+				continue;
+			}
+			PendingDecode *p = memnew(PendingDecode);
+			p->s = s;
+			p->lod = u.lod;
+			p->vertex_count = s->vertex_count;
+			p->index_count = s->index_count;
+			p->lod_count = s->lod_count;
+			p->position_stride = s->position_stride;
+			p->normal_stride = s->normal_stride;
+			p->attribute_stride = s->attribute_stride;
+			p->index_16 = s->index_16;
+			p->cpu_positions = s->cpu_positions;
+			p->cpu_normals = s->cpu_normals;
+			p->cpu_attributes = s->cpu_attributes;
+			p->cpu_index = s->cpu_index;
+			p->cpu_lod_index = s->cpu_lod_index;
+			p->cpu_lod_index_encoded = s->cpu_lod_index_encoded;
+			p->cpu_positions_encoded = s->cpu_positions_encoded;
+			p->cpu_normals_encoded = s->cpu_normals_encoded;
+			p->cpu_attributes_encoded = s->cpu_attributes_encoded;
+			p->cpu_index_encoded = s->cpu_index_encoded;
+			p->lod_index_counts.resize(s->lod_count);
+			for (uint32_t i = 0; i < s->lod_count; i++) {
+				p->lod_index_counts[i] = s->lods[i].index_count;
+			}
+			s->pending = p;
+			s->pending->task = WorkerThreadPool::get_singleton()->add_native_task(&MeshStorage::_mesh_streaming_decode_task, s->pending, false, "Mesh streaming decode");
+			decodes_in_flight++;
+			continue;
+		}
+		if (!WorkerThreadPool::get_singleton()->is_task_completed(s->pending->task)) {
+			decodes_in_flight++;
+			continue;
+		}
+		WorkerThreadPool::get_singleton()->wait_for_task_completion(s->pending->task);
+		s->pending->task = WorkerThreadPool::INVALID_TASK_ID;
+		if (s->pending->ok) {
+			const uint32_t lod = MAX(s->pending->lod, u.lod);
+			bytes += _mesh_surface_set_resident_lod(s, lod, &s->pending->raw);
+			ops++;
+		} else {
+			ERR_PRINT_ONCE("Mesh streaming: a compressed surface failed to decode.");
+		}
+		memdelete(s->pending);
+		s->pending = nullptr;
+	}
 }
 
 int MeshStorage::mesh_get_blend_shape_count(RID p_mesh) const {
@@ -580,7 +1269,12 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
-	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
+	Mesh::Surface *s = mesh->surfaces[p_surface];
+	if (s->streamed) {
+		_mesh_surface_unstream(p_mesh, s);
+	}
+
+	RD::get_singleton()->buffer_update(s->vertex_buffer, p_offset, data_size, r);
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -593,7 +1287,12 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
-	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->attribute_buffer, p_offset, data_size, r);
+	Mesh::Surface *s = mesh->surfaces[p_surface];
+	if (s->streamed) {
+		_mesh_surface_unstream(p_mesh, s);
+	}
+
+	RD::get_singleton()->buffer_update(s->attribute_buffer, p_offset, data_size, r);
 }
 
 void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -677,6 +1376,29 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 
 	RenderingServerTypes::SurfaceData sd;
 	sd.format = s.format;
+	if (s.streamed) {
+		// The GPU only holds a prefix
+		MeshStreamingRaw raw;
+		ERR_FAIL_COND_V_MSG(!_mesh_surface_load_raw(&s, raw), RenderingServerTypes::SurfaceData(), "Mesh streaming: could not decode surface.");
+		sd.vertex_data = raw.positions;
+		sd.vertex_data.append_array(raw.normals);
+		sd.attribute_data = raw.attributes;
+		sd.vertex_count = s.vertex_count;
+		sd.index_count = s.index_count;
+		sd.index_data = raw.index;
+		sd.primitive = s.primitive;
+		sd.aabb = s.aabb;
+		sd.uv_scale = s.uv_scale;
+		for (uint32_t i = 0; i < s.lod_count; i++) {
+			RenderingServerTypes::SurfaceData::LOD lod;
+			lod.edge_length = s.lods[i].edge_length;
+			lod.index_data = raw.lod_index[i];
+			sd.lods.push_back(lod);
+		}
+		sd.bone_aabbs = s.bone_aabbs;
+		sd.mesh_to_skeleton_xform = s.mesh_to_skeleton_xform;
+		return sd;
+	}
 	if (s.vertex_buffer.is_valid()) {
 		sd.vertex_data = RD::get_singleton()->buffer_get_data(s.vertex_buffer);
 		// When using an uncompressed buffer with normals, but without tangents, we have to trim the padding.
@@ -862,6 +1584,28 @@ void MeshStorage::mesh_set_path(RID p_mesh, const String &p_path) {
 	ERR_FAIL_NULL(mesh);
 
 	mesh->path = p_path;
+	for (uint32_t i = 0; i < mesh->surface_count; i++) {
+		_mesh_surface_set_debug_name(mesh, i);
+	}
+}
+
+// Name the surfaces GPU buffers "res://path:surface" so a draw in RenderDoc can be traced to its mesh
+void MeshStorage::_mesh_surface_set_debug_name(Mesh *p_mesh, uint32_t p_surface) {
+	if (p_mesh->path.is_empty() || p_surface >= p_mesh->surface_count) {
+		return;
+	}
+	const String name = p_mesh->path + ":" + itos(p_surface);
+	Mesh::Surface *s = p_mesh->surfaces[p_surface];
+	s->debug_name = name; // Streamed surfaces recreate their buffers
+	if (s->vertex_buffer.is_valid()) {
+		RD::get_singleton()->set_resource_name(s->vertex_buffer, name + " (vertices)");
+	}
+	if (s->attribute_buffer.is_valid()) {
+		RD::get_singleton()->set_resource_name(s->attribute_buffer, name + " (attributes)");
+	}
+	if (s->index_buffer.is_valid()) {
+		RD::get_singleton()->set_resource_name(s->index_buffer, name + " (indices)");
+	}
 }
 
 String MeshStorage::mesh_get_path(RID p_mesh) const {
@@ -886,6 +1630,12 @@ void MeshStorage::mesh_set_shadow_mesh(RID p_mesh, RID p_shadow_mesh) {
 
 	if (shadow_mesh) {
 		shadow_mesh->shadow_owners.insert(mesh);
+		// See mesh_add_surface
+		for (uint32_t i = 0; i < shadow_mesh->surface_count; i++) {
+			if (shadow_mesh->surfaces[i]->streamed) {
+				_mesh_surface_unstream(mesh->shadow_mesh, shadow_mesh->surfaces[i]);
+			}
+		}
 	}
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
@@ -1504,7 +2254,7 @@ void MeshStorage::_mesh_surface_generate_version_for_input_mask(Mesh::Surface::V
 			switch (i) {
 				case RSE::ARRAY_VERTEX:
 				case RSE::ARRAY_NORMAL:
-					offset = i == RSE::ARRAY_NORMAL ? position_stride * s->vertex_count : 0;
+					offset = i == RSE::ARRAY_NORMAL ? position_stride * (mis != nullptr ? s->vertex_count : s->resident_vertex_count) : 0;
 					buffer = mis != nullptr ? mis->vertex_buffer[p_current_buffer] : s->vertex_buffer;
 					break;
 				case RSE::ARRAY_TANGENT:
@@ -1552,7 +2302,11 @@ void MeshStorage::_mesh_surface_generate_version_for_input_mask(Mesh::Surface::V
 	v.previous_buffer = p_previous_buffer;
 	v.input_motion_vectors = p_input_motion_vectors;
 	v.point_size_emulated = p_point_size_emulated;
-	v.vertex_array = RD::get_singleton()->vertex_array_create(p_point_size_emulated ? 0 : s->vertex_count, v.vertex_format, buffers, offsets);
+	v.vertex_array = RD::get_singleton()->vertex_array_create(p_point_size_emulated ? 0 : (mis != nullptr ? s->vertex_count : s->resident_vertex_count), v.vertex_format, buffers, offsets);
+	if (s->streamed && v.vertex_array.is_null()) {
+		ERR_PRINT_ONCE(vformat("Mesh streaming: vertex array creation failed for a streamed surface (resident %d of %d vertices, buffer %d bytes, position stride %d, normal stride %d, attribute buffer %d bytes).",
+				s->resident_vertex_count, s->vertex_count, s->vertex_buffer_size, s->position_stride, s->normal_stride, s->attribute_buffer_size));
+	}
 }
 
 ////////////////// MULTIMESH

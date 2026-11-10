@@ -80,11 +80,19 @@ void GDType::initialize() {
 	init_state = InitState::MUTABLE;
 }
 
+bool GDType::_can_override(const StringName &p_name, Property::Type p_type) const {
+	if (!allow_inherited_overrides || self_property_map.has(p_name)) {
+		return false;
+	}
+	const Property *inherited = property_map.getptr(p_name);
+	return inherited != nullptr && inherited->type == p_type;
+}
+
 void GDType::bind_integer_constant(const StringName &p_enum, const StringName &p_name, int64_t p_constant, bool p_is_bitfield) {
 	ERR_FAIL_COND(!Thread::is_main_thread());
 	ERR_FAIL_COND(init_state != InitState::MUTABLE);
 	ERR_FAIL_COND_MSG(self_constant_map.has(p_name), vformat("Class '%s' already has constant '%s'.", String(name), String(p_name)));
-	ERR_FAIL_COND_MSG(property_map.has(p_name), vformat("Object '%s' already has property '%s'.", get_name(), p_name));
+	ERR_FAIL_COND_MSG(property_map.has(p_name) && !_can_override(p_name, Property::Type::INTEGER_CONSTANT), vformat("Object '%s' already has property '%s'.", get_name(), p_name));
 
 	constant_map[p_name] = p_constant;
 	self_constant_map[p_name] = p_constant;
@@ -144,11 +152,14 @@ bool GDType::bind_method(MethodBind *p_method, bool p_take_ownership) {
 	ERR_FAIL_COND_V(!Thread::is_main_thread(), false);
 	ERR_FAIL_COND_V(init_state != InitState::MUTABLE, false);
 
-	if (property_map.has(p_method->get_name())) {
+	const StringName method_name = p_method->get_name();
+	if (property_map.has(method_name) && !_can_override(method_name, Property::Type::METHOD)) {
+		// Print before freeing
+		ERR_PRINT(vformat("Object '%s' already has property '%s'.", get_name(), method_name));
 		if (p_take_ownership) {
 			memdelete(p_method);
 		}
-		ERR_FAIL_V_MSG(false, vformat("Object '%s' already has property '%s'.", get_name(), p_method->get_name()));
+		return false;
 	}
 
 	method_map[p_method->get_name()] = p_method;
@@ -177,7 +188,7 @@ void GDType::add_property(const PropertyInfo &p_pinfo, const StringName &p_sette
 	ERR_FAIL_COND(!Thread::is_main_thread());
 	ERR_FAIL_COND(init_state != InitState::MUTABLE);
 
-	ERR_FAIL_COND_MSG(property_map.has(p_pinfo.name), vformat("Object '%s' already has property '%s'.", get_name(), p_pinfo.name));
+	ERR_FAIL_COND_MSG(property_map.has(p_pinfo.name) && !_can_override(p_pinfo.name, Property::Type::SETGET), vformat("Object '%s' already has property '%s'.", get_name(), p_pinfo.name));
 
 	const MethodBind *const *mb_set = nullptr;
 	if (p_setter) {

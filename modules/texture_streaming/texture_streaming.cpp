@@ -265,6 +265,9 @@ TextureStreaming::TextureStreaming() {
 	GLOBAL_DEF(PropertyInfo(Variant::BOOL, "rendering/textures/streaming/memory_budget_enabled"), false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/memory_budget_mb"), 512);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/max_ops_per_second"), 200);
+	// Perframe cap on reloads handed to the renderer
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/max_ops_per_frame", PROPERTY_HINT_RANGE, "0,64,1"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/textures/streaming/mip_bias", PROPERTY_HINT_RANGE, "-4,4,0.1"), 0.0);
 	// Upload bandwidth cap. Every reload recreates the texture from the new mip down, so one op on a
 	// 4K BC7 texture is ~22 MB, counting ops alone lets a burst of those stall the GPU transfer queue
 	// and, behind it, anything on the main thread that touches the RenderingDevice. 0 = unlimited.
@@ -282,6 +285,8 @@ TextureStreaming::TextureStreaming() {
 	setting_streaming_is_enabled = GLOBAL_GET("rendering/textures/streaming/enabled");
 	setting_max_ops_per_second = GLOBAL_GET("rendering/textures/streaming/max_ops_per_second");
 	setting_max_mb_per_second = GLOBAL_GET("rendering/textures/streaming/max_mb_per_second");
+	setting_max_ops_per_frame = GLOBAL_GET("rendering/textures/streaming/max_ops_per_frame");
+	setting_mip_bias = GLOBAL_GET("rendering/textures/streaming/mip_bias");
 	setting_min_lod = uint8_t(CLAMP(int(GLOBAL_GET("rendering/textures/streaming/min_lod")), 0, 13));
 	setting_max_lod = uint8_t(CLAMP(int(GLOBAL_GET("rendering/textures/streaming/max_lod")), 0, 13));
 	setting_budget_mb = GLOBAL_GET("rendering/textures/streaming/memory_budget_mb");
@@ -309,6 +314,8 @@ TextureStreaming::~TextureStreaming() {
 void TextureStreaming::_on_settings_changed() {
 	setting_max_ops_per_second = GLOBAL_GET("rendering/textures/streaming/max_ops_per_second");
 	setting_max_mb_per_second = GLOBAL_GET("rendering/textures/streaming/max_mb_per_second");
+	setting_max_ops_per_frame = GLOBAL_GET("rendering/textures/streaming/max_ops_per_frame");
+	setting_mip_bias = GLOBAL_GET("rendering/textures/streaming/mip_bias");
 	setting_min_lod = uint8_t(CLAMP(int(GLOBAL_GET("rendering/textures/streaming/min_lod")), 0, 13));
 	setting_max_lod = uint8_t(CLAMP(int(GLOBAL_GET("rendering/textures/streaming/max_lod")), 0, 13));
 	setting_budget_mb = GLOBAL_GET("rendering/textures/streaming/memory_budget_mb");
@@ -414,6 +421,7 @@ void TextureStreaming::_render_thread_specific_initialization() {
 }
 
 void TextureStreaming::_feedback_frame_done_callback() {
+	ops_this_frame.store(0, std::memory_order_relaxed); // New frame
 	// _feedback_frame_done_callback_render_thread must be called on the render thread since it interacts with RD.
 	RS::get_singleton()->call_on_render_thread(callable_mp(this, &TextureStreaming::_feedback_frame_done_callback_render_thread));
 }
@@ -574,7 +582,9 @@ void TextureStreaming::_process_material_feedback_buffer(MaterialFeedbackBuffer 
 
 				// Guard against invalid values that would cause undefined behavior in log2.
 				// If texel_coverage is <= 0, request highest quality (mip 0).
-				int required_mip = (texel_coverage > 0.0f) ? int(Math::floor(Math::log2(texel_coverage))) : 0;
+				// The samplers add their LOD bias to the same log2
+				const float mip_bias = sampler_mip_bias.load(std::memory_order_relaxed) + setting_mip_bias;
+				int required_mip = (texel_coverage > 0.0f) ? int(Math::floor(Math::log2(texel_coverage) + mip_bias)) : 0;
 
 				// Clamp to valid mip range for this texture.
 				uint8_t clamped_mip = uint8_t(CLAMP(required_mip, 0, int(state->get_mip_count()) - 1));
@@ -909,6 +919,9 @@ void TextureStreaming::_do_texture_reload(RID p_state_rid) {
 	} else if (target_mip < current) {
 		// Improving quality
 		next_mip = current - 1;
+		while (next_mip > target_mip && state->get_bytes_at_mip(next_mip) < 1024ull * 1024ull) {
+			next_mip--;
+		}
 	} else {
 		// Reducing quality
 		next_mip = current + 1; 
@@ -941,6 +954,19 @@ void TextureStreaming::_do_texture_reload(RID p_state_rid) {
 			}
 		}
 	}
+
+	// Per frame cap
+	if (!is_flushing && setting_max_ops_per_frame > 0) {
+		uint32_t waited_usec = 0;
+		while (ops_this_frame.load(std::memory_order_relaxed) >= setting_max_ops_per_frame && waited_usec < 250000) {
+			if (state->removing.load(std::memory_order_relaxed)) {
+				return;
+			}
+			OS::get_singleton()->delay_usec(500);
+			waited_usec += 500;
+		}
+	}
+	ops_this_frame.fetch_add(1, std::memory_order_relaxed);
 
 	// Perform the actual texture reload at the new mip level. Hold the states reload_mutex for the
 	// part that touches the texture object, and recheck `removing` under i,: texture_remove() sets

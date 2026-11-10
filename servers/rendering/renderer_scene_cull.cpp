@@ -2389,6 +2389,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 
 	bool animated_material_found = false;
 	const bool dynamic_casters_only = RSG::light_storage->light_get_bake_mode(p_instance->base) == RSE::LIGHT_BAKE_STATIC;
+	const uint32_t shadows_before = max_shadows_used;
 
 	switch (RSG::light_storage->light_get_type(p_instance->base)) {
 		case RSE::LIGHT_DIRECTIONAL: {
@@ -2684,6 +2685,26 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 			shadow_data.light = light->instance;
 			shadow_data.pass = 0;
 		}
+	}
+
+	if (dynamic_casters_only) {
+		bool any_casters = false;
+		for (uint32_t s = shadows_before; s < max_shadows_used; s++) {
+			if (render_shadow_data[s].instances.size() > 0) {
+				any_casters = true;
+				break;
+			}
+		}
+		RSG::light_storage->light_instance_set_shadow_empty(light->instance, !any_casters);
+		if (!any_casters) {
+			for (uint32_t s = shadows_before; s < max_shadows_used; s++) {
+				render_shadow_data[s].instances.clear();
+			}
+			max_shadows_used = shadows_before;
+			return false;
+		}
+	} else {
+		RSG::light_storage->light_instance_set_shadow_empty(light->instance, false);
 	}
 
 	return animated_material_found;
@@ -3504,6 +3525,18 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		// Directional Shadows
 
 		for (uint32_t i = 0; i < cull.shadow_count; i++) {
+			if (cull.shadows[i].dynamic_casters_only) {
+				bool any_casters = false;
+				for (uint32_t j = 0; j < cull.shadows[i].cascade_count && !any_casters; j++) {
+					any_casters = scene_cull_result.directional_shadows[i].cascade_geometry_instances[j].size() > 0;
+				}
+				RSG::light_storage->light_instance_set_shadow_empty(cull.shadows[i].light_instance, !any_casters);
+				if (!any_casters) {
+					continue;
+				}
+			} else {
+				RSG::light_storage->light_instance_set_shadow_empty(cull.shadows[i].light_instance, false);
+			}
 			for (uint32_t j = 0; j < cull.shadows[i].cascade_count; j++) {
 				const Cull::Shadow::Cascade &c = cull.shadows[i].cascades[j];
 				//			print_line("shadow " + itos(i) + " cascade " + itos(j) + " elements: " + itos(c.cull_result.size()));

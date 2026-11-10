@@ -308,6 +308,12 @@ uint64_t Utilities::get_rendering_info(RSE::RenderingInfo p_info) {
 		return buffer_mem_cache;
 	} else if (p_info == RSE::RENDERING_INFO_VIDEO_MEM_USED) {
 		return total_mem_cache;
+	} else if (p_info == RSE::RENDERING_INFO_MESH_STREAMING_RESIDENT_MEM) {
+		return MeshStorage::get_singleton()->mesh_streaming_get_resident_bytes();
+	} else if (p_info == RSE::RENDERING_INFO_MESH_STREAMING_FULL_MEM) {
+		return MeshStorage::get_singleton()->mesh_streaming_get_full_bytes();
+	} else if (p_info == RSE::RENDERING_INFO_MESH_STREAMING_RAM_MEM) {
+		return MeshStorage::get_singleton()->mesh_streaming_get_ram_bytes();
 	}
 	return 0;
 }

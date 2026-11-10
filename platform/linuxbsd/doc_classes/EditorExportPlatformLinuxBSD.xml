@@ -17,6 +17,9 @@
 		<member name="binary_format/embed_pck" type="bool" setter="" getter="">
 			If [code]true[/code], project resources are embedded into the executable.
 		</member>
+		<member name="binary_format/pck_compression" type="int" setter="" getter="">
+			Compresses the files stored in the exported PCK with Zstandard at the given level ([code]0[/code] stores them uncompressed)
+		</member>
 		<member name="custom_template/debug" type="String" setter="" getter="">
 			Path to the custom export template. If left empty, default template is used.
 		</member>
@@ -66,6 +69,12 @@
 		</member>
 		<member name="texture_format/s3tc_bptc" type="bool" setter="" getter="">
 			If [code]true[/code], project textures are exported in the S3TC/BPTC format.
+		</member>
+		<member name="texture_format/size_limit" type="int" setter="" getter="">
+			Caps the resolution of every imported [Texture2D]
+		</member>
+		<member name="texture_format/size_limit_exclude" type="String" setter="" getter="">
+			Comma separated list of filters (ex [code]res://models/hero/*, *_UI.png[/code]) matched against the source paths of textures that must keep their full resolution when [member texture_format/size_limit] is set
 		</member>
 	</members>
 </class>

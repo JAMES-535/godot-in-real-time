@@ -19,6 +19,11 @@ layout(set = 0, binding = 0) uniform BakeParameters {
 	int shadowmask_light_idx;
 	uint transparency_rays;
 	float supersampling_factor;
+
+	uint shadowmask_layers;
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 bake_params;
 
@@ -87,7 +92,7 @@ struct Light {
 	float indirect_energy;
 	float shadow_blur;
 	bool static_bake;
-	uint pad;
+	int mask_channel;
 
 	vec4 area_width;
 	vec4 area_height;

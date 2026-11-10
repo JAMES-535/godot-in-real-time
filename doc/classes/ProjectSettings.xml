@@ -3244,6 +3244,30 @@
 			[b]Note:[/b] [member rendering/mesh_lod/lod_change/threshold_pixels] does not affect [GeometryInstance3D] visibility ranges (also known as "manual" LOD or hierarchical LOD).
 			[b]Note:[/b] This property is only read when the project starts. To adjust the automatic LOD threshold at runtime, set [member Viewport.mesh_lod_threshold] on the root [Viewport].
 		</member>
+		<member name="rendering/mesh_streaming/compress_ram_copies" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], the RAM copies kept for streamed meshes are stored with meshoptimizers vertex and index codecs and decoded on worker threads when a mesh needs more detail
+		</member>
+		<member name="rendering/mesh_streaming/enabled" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], meshes with LODs are uploaded to video memory at their lowest LOD only and refined on demand
+		</member>
+		<member name="rendering/mesh_streaming/max_mb_per_frame" type="int" setter="" getter="" default="32">
+			Upper bound on streamed mesh data uploaded per frame in megabytes
+		</member>
+		<member name="rendering/mesh_streaming/max_ops_per_frame" type="int" setter="" getter="" default="16">
+			Maximum number of surfaces upgraded per frame
+		</member>
+		<member name="rendering/mesh_streaming/min_vertices" type="int" setter="" getter="" default="1024">
+			Surfaces with fewer vertices than this are uploaded in full and never streamed
+		</member>
+		<member name="rendering/mesh_streaming/ram_budget_mb" type="int" setter="" getter="" default="2048">
+			Streamed meshes keep a copy of their full data in RAM
+		</member>
+		<member name="rendering/mesh_streaming/release_after_seconds" type="float" setter="" getter="" default="10.0">
+			Seconds a surface can go without being drawn at its resident detail before the unused detail is released from video memory. [code]0[/code] never releases
+		</member>
+		<member name="rendering/mesh_streaming/vram_budget_mb" type="int" setter="" getter="" default="0">
+			Video memory budget for all streamed meshes together
+		</member>
 		<member name="rendering/occlusion_culling/bvh_build_quality" type="int" setter="" getter="" default="2">
 			The [url=https://en.wikipedia.org/wiki/Bounding_volume_hierarchy]Bounding Volume Hierarchy[/url] quality to use when rendering the occlusion culling buffer. Higher values will result in more accurate occlusion culling, at the cost of higher CPU usage. See also [member rendering/occlusion_culling/occlusion_rays_per_thread].
 			[b]Note:[/b] This property is only read when the project starts. To adjust the BVH build quality at runtime, use [method RenderingServer.viewport_set_occlusion_culling_build_quality].

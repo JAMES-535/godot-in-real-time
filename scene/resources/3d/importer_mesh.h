@@ -83,9 +83,14 @@ protected:
 	void _set_data(const Dictionary &p_data);
 	Dictionary _get_data() const;
 
-	void _generate_lods_bind(float p_normal_merge_angle, float p_normal_split_angle, Array p_skin_pose_transform_array);
+	void _generate_lods_bind(float p_normal_merge_angle, float p_normal_split_angle, Array p_skin_pose_transform_array, int p_flags = 0);
 
 	static void _bind_methods();
+
+#ifndef DISABLE_DEPRECATED
+	void _generate_lods_bind_compat_lodflags(float p_normal_merge_angle, float p_normal_split_angle, Array p_skin_pose_transform_array);
+	static void _bind_compatibility_methods();
+#endif
 
 public:
 	static Ref<ImporterMesh> merge_importer_meshes(const TypedArray<ImporterMesh> &p_importer_meshes, const TypedArray<Transform3D> &p_relative_transforms, bool p_deduplicate_surfaces = true);
@@ -117,7 +122,11 @@ public:
 
 	void optimize_indices();
 
-	void generate_lods(float p_normal_merge_angle, Array p_skin_pose_transform_array);
+	enum LODFlags {
+		LOD_FLAG_LOCK_BORDER = 1, // Keep the geometric boundary
+		LOD_FLAG_PERMISSIVE = 2, // Allow collapses across attribute seams
+	};
+	void generate_lods(float p_normal_merge_angle, Array p_skin_pose_transform_array, uint32_t p_flags = 0);
 
 	void create_shadow_mesh();
 	Ref<ImporterMesh> get_shadow_mesh() const;
@@ -139,3 +148,5 @@ public:
 	static Ref<ImporterMesh> from_mesh(const Ref<Mesh> &p_mesh);
 	void clear();
 };
+
+VARIANT_ENUM_CAST(ImporterMesh::LODFlags);

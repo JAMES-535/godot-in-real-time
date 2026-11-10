@@ -61,6 +61,11 @@ private:
 	// If a single atlas is too large, it's split and recombined during loading.
 	TypedArray<TextureLayered> storage_light_textures;
 	TypedArray<TextureLayered> storage_shadowmask_textures;
+	int shadowmask_layers = 0;
+	// False when the mask textures only hold static light channels
+	bool directional_shadowmask = true;
+	ShadowmaskMode requested_shadowmask_mode = SHADOWMASK_MODE_NONE;
+	Dictionary shadowmask_light_channels;
 
 	bool uses_spherical_harmonics = false;
 	bool interior = false;
@@ -117,6 +122,7 @@ public:
 
 	void update_shadowmask_mode(ShadowmaskMode p_mode);
 	ShadowmaskMode get_shadowmask_mode() const;
+	ShadowmaskMode get_shadowmask_mode_requested() const;
 
 	bool is_interior() const;
 	float get_baked_exposure() const;
@@ -140,7 +146,15 @@ public:
 	void clear_shadowmask_textures();
 	bool has_shadowmask_textures();
 
+	void set_shadowmask_layers(int p_layers);
+	int get_shadowmask_layers() const;
+	void set_directional_shadowmask(bool p_enabled);
+	bool has_directional_shadowmask() const;
+	void set_shadowmask_light_channels(const Dictionary &p_channels);
+	Dictionary get_shadowmask_light_channels() const;
+
 	void update_specular_intensity(float p_intensity);
+	void update_static_light_specular(float p_intensity);
 
 	virtual RID get_rid() const override;
 	LightmapGIData();
@@ -214,9 +228,11 @@ private:
 	bool directional = false;
 	bool use_texture_for_bounces = true;
 	LightmapGIData::ShadowmaskMode shadowmask_mode = LightmapGIData::SHADOWMASK_MODE_NONE;
+	bool static_shadowmask = true;
 	GenerateProbes gen_probes = GENERATE_PROBES_SUBDIV_8;
 	Ref<CameraAttributes> camera_attributes;
 	float specular_intensity = 0.0f;
+	float static_light_specular = 1.0f;
 
 	Ref<LightmapGIData> light_data;
 	Node *last_owner = nullptr;
@@ -249,6 +265,8 @@ private:
 	int pending_lightmap_frames = 0;
 	bool _assign_lightmap_user(int p_index);
 	void _retry_pending_lightmap_users();
+	void _apply_shadowmask_channels();
+	HashMap<Light3D *, int> _assign_shadowmask_channels(const Vector<LightsFound> &p_lights) const;
 
 	struct BSPSimplex {
 		int vertices[4] = {};
@@ -320,6 +338,8 @@ public:
 
 	void set_shadowmask_mode(LightmapGIData::ShadowmaskMode p_mode);
 	LightmapGIData::ShadowmaskMode get_shadowmask_mode() const;
+	void set_static_shadowmask(bool p_enable);
+	bool is_static_shadowmask_enabled() const;
 
 	void set_use_texture_for_bounces(bool p_enable);
 	bool is_using_texture_for_bounces() const;
@@ -368,6 +388,8 @@ public:
 
 	float get_specular_intensity() const;
 	void set_specular_intensity(float p_strength);
+	float get_static_light_specular() const;
+	void set_static_light_specular(float p_strength);
 
 	AABB get_aabb() const override;
 

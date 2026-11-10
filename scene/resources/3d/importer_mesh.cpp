@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "importer_mesh.h"
+#include "importer_mesh.compat.inc"
 
 #include "core/io/marshalls.h"
 #include "core/math/random_pcg.h"
@@ -567,7 +568,7 @@ void ImporterMesh::optimize_indices() {
 	} \
 	write_array[vert_idx] = transformed_vert;
 
-void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transform_array) {
+void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transform_array, uint32_t p_flags) {
 	if (!SurfaceTool::simplify_scale_func) {
 		return;
 	}
@@ -772,8 +773,14 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 
 			int simplify_options = SurfaceTool::SIMPLIFY_SPARSE; // Does not change appearance, but speeds up subsequent iterations.
 
-			// Lock geometric boundary in case the mesh is composed of multiple material subsets.
-			simplify_options |= SurfaceTool::SIMPLIFY_LOCK_BORDER;
+			if (p_flags & LOD_FLAG_LOCK_BORDER) {
+				// Lock geometric boundary in case the mesh is composed of multiple material subsets.
+				simplify_options |= SurfaceTool::SIMPLIFY_LOCK_BORDER;
+			}
+
+			if (p_flags & LOD_FLAG_PERMISSIVE) {
+				simplify_options |= SurfaceTool::SIMPLIFY_PERMISSIVE;
+			}
 
 			if (allow_prune) {
 				// Remove small disconnected components.
@@ -847,9 +854,9 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 	}
 }
 
-void ImporterMesh::_generate_lods_bind(float p_normal_merge_angle, float p_normal_split_angle, Array p_skin_pose_transform_array) {
+void ImporterMesh::_generate_lods_bind(float p_normal_merge_angle, float p_normal_split_angle, Array p_skin_pose_transform_array, int p_flags) {
 	// p_normal_split_angle is unused, but kept for compatibility
-	generate_lods(p_normal_merge_angle, p_skin_pose_transform_array);
+	generate_lods(p_normal_merge_angle, p_skin_pose_transform_array, uint32_t(p_flags));
 }
 
 bool ImporterMesh::has_mesh() const {
@@ -1347,6 +1354,7 @@ Error ImporterMesh::lightmap_unwrap_cached(const Transform3D &p_base_transform, 
 		s.name = get_surface_name(i);
 
 		SurfaceTool::create_vertex_array_from_arrays(arrays, s.vertices, &s.format);
+		s.format |= get_surface_format(i) & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
 
 		PackedVector3Array rvertices = arrays[Mesh::ARRAY_VERTEX];
 		int vc = rvertices.size();
@@ -1569,7 +1577,10 @@ void ImporterMesh::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_surface_name", "surface_idx", "name"), &ImporterMesh::set_surface_name);
 	ClassDB::bind_method(D_METHOD("set_surface_material", "surface_idx", "material"), &ImporterMesh::set_surface_material);
 
-	ClassDB::bind_method(D_METHOD("generate_lods", "normal_merge_angle", "normal_split_angle", "bone_transform_array"), &ImporterMesh::_generate_lods_bind);
+	ClassDB::bind_method(D_METHOD("generate_lods", "normal_merge_angle", "normal_split_angle", "bone_transform_array", "flags"), &ImporterMesh::_generate_lods_bind, DEFVAL(0));
+
+	BIND_ENUM_CONSTANT(LOD_FLAG_LOCK_BORDER);
+	BIND_ENUM_CONSTANT(LOD_FLAG_PERMISSIVE);
 	ClassDB::bind_method(D_METHOD("get_mesh", "base_mesh"), &ImporterMesh::get_mesh, DEFVAL(Ref<ArrayMesh>()));
 	ClassDB::bind_static_method("ImporterMesh", D_METHOD("from_mesh", "mesh"), &ImporterMesh::from_mesh);
 	ClassDB::bind_method(D_METHOD("clear"), &ImporterMesh::clear);

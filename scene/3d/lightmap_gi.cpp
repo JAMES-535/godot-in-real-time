@@ -200,6 +200,25 @@ RID LightmapGIData::get_rid() const {
 
 void LightmapGIData::clear() {
 	users.clear();
+	shadowmask_light_channels.clear();
+	set_shadowmask_layers(0);
+}
+
+void LightmapGIData::set_shadowmask_layers(int p_layers) {
+	shadowmask_layers = p_layers;
+	RS::get_singleton()->lightmap_set_shadowmask_layers(lightmap, p_layers);
+}
+
+int LightmapGIData::get_shadowmask_layers() const {
+	return shadowmask_layers;
+}
+
+void LightmapGIData::set_shadowmask_light_channels(const Dictionary &p_channels) {
+	shadowmask_light_channels = p_channels;
+}
+
+Dictionary LightmapGIData::get_shadowmask_light_channels() const {
+	return shadowmask_light_channels;
 }
 
 void LightmapGIData::_reset_lightmap_textures() {
@@ -227,8 +246,25 @@ bool LightmapGIData::_is_using_packed_directional() const {
 	return _uses_packed_directional;
 }
 
+void LightmapGIData::set_directional_shadowmask(bool p_enabled) {
+	if (directional_shadowmask == p_enabled) {
+		return;
+	}
+	directional_shadowmask = p_enabled;
+	update_shadowmask_mode(get_shadowmask_mode_requested());
+}
+
+bool LightmapGIData::has_directional_shadowmask() const {
+	return directional_shadowmask;
+}
+
 void LightmapGIData::update_shadowmask_mode(ShadowmaskMode p_mode) {
-	RS::get_singleton()->lightmap_set_shadowmask_mode(lightmap, (RSE::ShadowmaskMode)p_mode);
+	requested_shadowmask_mode = p_mode;
+	RS::get_singleton()->lightmap_set_shadowmask_mode(lightmap, directional_shadowmask ? (RSE::ShadowmaskMode)p_mode : RSE::SHADOWMASK_MODE_NONE);
+}
+
+LightmapGIData::ShadowmaskMode LightmapGIData::get_shadowmask_mode_requested() const {
+	return requested_shadowmask_mode;
 }
 
 LightmapGIData::ShadowmaskMode LightmapGIData::get_shadowmask_mode() const {
@@ -237,6 +273,10 @@ LightmapGIData::ShadowmaskMode LightmapGIData::get_shadowmask_mode() const {
 
 void LightmapGIData::update_specular_intensity(float p_intensity) {
 	RS::get_singleton()->lightmap_set_specular_intensity(lightmap, p_intensity);
+}
+
+void LightmapGIData::update_static_light_specular(float p_intensity) {
+	RS::get_singleton()->lightmap_set_static_light_specular(lightmap, p_intensity);
 }
 
 void LightmapGIData::set_capture_data(const AABB &p_bounds, bool p_interior, const PackedVector3Array &p_points, const PackedColorArray &p_point_sh, const PackedInt32Array &p_tetrahedra, const PackedInt32Array &p_bsp_tree, float p_baked_exposure, uint32_t p_lightprobe_hash) {
@@ -352,6 +392,12 @@ void LightmapGIData::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_shadowmask_textures", "shadowmask_textures"), &LightmapGIData::set_shadowmask_textures);
 	ClassDB::bind_method(D_METHOD("get_shadowmask_textures"), &LightmapGIData::get_shadowmask_textures);
+	ClassDB::bind_method(D_METHOD("set_shadowmask_layers", "layers"), &LightmapGIData::set_shadowmask_layers);
+	ClassDB::bind_method(D_METHOD("set_directional_shadowmask", "enabled"), &LightmapGIData::set_directional_shadowmask);
+	ClassDB::bind_method(D_METHOD("has_directional_shadowmask"), &LightmapGIData::has_directional_shadowmask);
+	ClassDB::bind_method(D_METHOD("get_shadowmask_layers"), &LightmapGIData::get_shadowmask_layers);
+	ClassDB::bind_method(D_METHOD("set_shadowmask_light_channels", "channels"), &LightmapGIData::set_shadowmask_light_channels);
+	ClassDB::bind_method(D_METHOD("get_shadowmask_light_channels"), &LightmapGIData::get_shadowmask_light_channels);
 
 	ClassDB::bind_method(D_METHOD("set_uses_spherical_harmonics", "uses_spherical_harmonics"), &LightmapGIData::set_uses_spherical_harmonics);
 	ClassDB::bind_method(D_METHOD("is_using_spherical_harmonics"), &LightmapGIData::is_using_spherical_harmonics);
@@ -369,6 +415,9 @@ void LightmapGIData::_bind_methods() {
 
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "lightmap_textures", PROPERTY_HINT_ARRAY_TYPE, "TextureLayered", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_READ_ONLY), "set_lightmap_textures", "get_lightmap_textures");
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "shadowmask_textures", PROPERTY_HINT_ARRAY_TYPE, "TextureLayered", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_READ_ONLY), "set_shadowmask_textures", "get_shadowmask_textures");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "shadowmask_layers", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_READ_ONLY), "set_shadowmask_layers", "get_shadowmask_layers");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "directional_shadowmask", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_READ_ONLY), "set_directional_shadowmask", "has_directional_shadowmask");
+	ADD_PROPERTY(PropertyInfo(Variant::DICTIONARY, "shadowmask_light_channels", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_READ_ONLY), "set_shadowmask_light_channels", "get_shadowmask_light_channels");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "uses_spherical_harmonics", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "set_uses_spherical_harmonics", "is_using_spherical_harmonics");
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "user_data", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "_set_user_data", "_get_user_data");
 	ADD_PROPERTY(PropertyInfo(Variant::DICTIONARY, "probe_data", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "_set_probe_data", "_get_probe_data");
@@ -924,6 +973,9 @@ LightmapGI::BakeError LightmapGI::_save_and_reimport_atlas_textures(const Ref<Li
 			config->set_value("params", "compress/mode", 2);
 		}
 		config->set_value("params", "compress/channel_pack", 1);
+		if (p_is_shadowmask && images[0]->get_format() != Image::FORMAT_R8) {
+			config->set_value("params", "compress/high_quality", true);
+		}
 		config->set_value("params", "mipmaps/generate", false);
 		config->set_value("params", "slices/horizontal", 1);
 		config->set_value("params", "slices/vertical", texture_slice_count);
@@ -1133,6 +1185,7 @@ LightmapGI::BakeError LightmapGI::bake(Node *p_from_node, String p_image_data_pa
 	Vector<Lightmapper::MeshData> mesh_data;
 	Vector<LightsFound> lights_found;
 	Vector<Vector3> probes_found;
+	HashMap<Light3D *, int> mask_channels;
 	AABB bounds;
 	{
 		Vector<MeshesFound> meshes_found;
@@ -1441,6 +1494,9 @@ LightmapGI::BakeError LightmapGI::bake(Node *p_from_node, String p_image_data_pa
 		for (int i = 0; i < mesh_data.size(); i++) {
 			lightmapper->add_mesh(mesh_data[i]);
 		}
+		if (static_shadowmask) {
+			mask_channels = _assign_shadowmask_channels(lights_found);
+		}
 		for (int i = 0; i < lights_found.size(); i++) {
 			Light3D *light = lights_found[i].light;
 			if (light->is_editor_only()) {
@@ -1448,6 +1504,7 @@ LightmapGI::BakeError LightmapGI::bake(Node *p_from_node, String p_image_data_pa
 				// as this results in inconsistent visuals when running the project.
 				continue;
 			}
+			const int mask_channel = mask_channels.has(light) ? mask_channels[light] : -1;
 
 			Transform3D xf = lights_found[i].xform;
 
@@ -1464,20 +1521,20 @@ LightmapGI::BakeError LightmapGI::bake(Node *p_from_node, String p_image_data_pa
 			if (Object::cast_to<DirectionalLight3D>(light)) {
 				DirectionalLight3D *l = Object::cast_to<DirectionalLight3D>(light);
 				if (l->get_sky_mode() != DirectionalLight3D::SKY_MODE_SKY_ONLY) {
-					lightmapper->add_directional_light(light->get_name(), light->get_bake_mode() == Light3D::BAKE_STATIC, -xf.basis.get_column(Vector3::AXIS_Z).normalized(), linear_color, energy, indirect_energy, l->get_param(Light3D::PARAM_SIZE), l->get_param(Light3D::PARAM_SHADOW_BLUR));
+					lightmapper->add_directional_light(light->get_name(), light->get_bake_mode() == Light3D::BAKE_STATIC, -xf.basis.get_column(Vector3::AXIS_Z).normalized(), linear_color, energy, indirect_energy, l->get_param(Light3D::PARAM_SIZE), l->get_param(Light3D::PARAM_SHADOW_BLUR), mask_channel);
 				}
 			} else if (Object::cast_to<OmniLight3D>(light)) {
 				OmniLight3D *l = Object::cast_to<OmniLight3D>(light);
 				if (use_physical_light_units) {
 					energy *= (1.0 / (Math::PI * 4.0));
 				}
-				lightmapper->add_omni_light(light->get_name(), light->get_bake_mode() == Light3D::BAKE_STATIC, xf.origin, linear_color, energy, indirect_energy, l->get_param(Light3D::PARAM_RANGE), l->get_param(Light3D::PARAM_ATTENUATION), l->get_param(Light3D::PARAM_SIZE), l->get_param(Light3D::PARAM_SHADOW_BLUR));
+				lightmapper->add_omni_light(light->get_name(), light->get_bake_mode() == Light3D::BAKE_STATIC, xf.origin, linear_color, energy, indirect_energy, l->get_param(Light3D::PARAM_RANGE), l->get_param(Light3D::PARAM_ATTENUATION), l->get_param(Light3D::PARAM_SIZE), l->get_param(Light3D::PARAM_SHADOW_BLUR), mask_channel);
 			} else if (Object::cast_to<SpotLight3D>(light)) {
 				SpotLight3D *l = Object::cast_to<SpotLight3D>(light);
 				if (use_physical_light_units) {
 					energy *= (1.0 / Math::PI);
 				}
-				lightmapper->add_spot_light(light->get_name(), light->get_bake_mode() == Light3D::BAKE_STATIC, xf.origin, -xf.basis.get_column(Vector3::AXIS_Z).normalized(), linear_color, energy, indirect_energy, l->get_param(Light3D::PARAM_RANGE), l->get_param(Light3D::PARAM_ATTENUATION), l->get_param(Light3D::PARAM_SPOT_ANGLE), l->get_param(Light3D::PARAM_SPOT_ATTENUATION), l->get_param(Light3D::PARAM_SIZE), l->get_param(Light3D::PARAM_SHADOW_BLUR));
+				lightmapper->add_spot_light(light->get_name(), light->get_bake_mode() == Light3D::BAKE_STATIC, xf.origin, -xf.basis.get_column(Vector3::AXIS_Z).normalized(), linear_color, energy, indirect_energy, l->get_param(Light3D::PARAM_RANGE), l->get_param(Light3D::PARAM_ATTENUATION), l->get_param(Light3D::PARAM_SPOT_ANGLE), l->get_param(Light3D::PARAM_SPOT_ATTENUATION), l->get_param(Light3D::PARAM_SIZE), l->get_param(Light3D::PARAM_SHADOW_BLUR), mask_channel);
 			} else if (Object::cast_to<AreaLight3D>(light)) {
 				AreaLight3D *l = Object::cast_to<AreaLight3D>(light);
 				if (use_physical_light_units) {
@@ -1579,7 +1636,7 @@ LightmapGI::BakeError LightmapGI::bake(Node *p_from_node, String p_image_data_pa
 
 	const String texture_filename = p_image_data_path.get_basename();
 	const int shadowmask_texture_count = lightmapper->get_shadowmask_texture_count();
-	const bool save_shadowmask = shadowmask_mode != LightmapGIData::SHADOWMASK_MODE_NONE && shadowmask_texture_count > 0;
+	const bool save_shadowmask = shadowmask_texture_count > 0;
 
 	// Save the lightmap atlases.
 	BakeError save_err = _save_and_reimport_atlas_textures(lightmapper, texture_filename, lightmap_textures, false);
@@ -1607,8 +1664,22 @@ LightmapGI::BakeError LightmapGI::bake(Node *p_from_node, String p_image_data_pa
 
 	if (save_shadowmask) {
 		gi_data->set_shadowmask_textures(shadowmask_textures);
+		gi_data->set_shadowmask_layers(lightmapper->get_shadowmask_layers());
+		gi_data->set_directional_shadowmask(lightmapper->has_directional_shadowmask());
+		if (!lightmapper->has_directional_shadowmask() && shadowmask_mode != LightmapGIData::SHADOWMASK_MODE_NONE) {
+			WARN_PRINT(vformat("%s: Shadowmask Mode is %s but no DirectionalLight3D with bake mode Dynamic was baked", get_path(), shadowmask_mode == LightmapGIData::SHADOWMASK_MODE_REPLACE ? "Replace" : "Overlay"));
+		}
+		Dictionary channels;
+		for (const KeyValue<Light3D *, int> &kv : mask_channels) {
+			channels[get_path_to(kv.key)] = kv.value;
+			kv.key->set_shadowmask_channel(kv.value);
+		}
+		gi_data->set_shadowmask_light_channels(channels);
 	} else {
 		gi_data->clear_shadowmask_textures();
+		gi_data->set_shadowmask_layers(0);
+		gi_data->set_directional_shadowmask(true);
+		gi_data->set_shadowmask_light_channels(Dictionary());
 	}
 
 	gi_data->set_uses_spherical_harmonics(directional);
@@ -1851,6 +1922,7 @@ bool LightmapGI::_assign_lightmap_user(int p_index) {
 void LightmapGI::_assign_lightmaps() {
 	ERR_FAIL_COND(light_data.is_null());
 
+	_apply_shadowmask_channels();
 	pending_lightmap_users.clear();
 	for (int i = 0; i < light_data->get_user_count(); i++) {
 		if (!_assign_lightmap_user(i)) {
@@ -1873,6 +1945,7 @@ void LightmapGI::_retry_pending_lightmap_users() {
 		return;
 	}
 
+	_apply_shadowmask_channels();
 	LocalVector<int> still_missing;
 	for (int idx : pending_lightmap_users) {
 		if (idx >= light_data->get_user_count() || !_assign_lightmap_user(idx)) {
@@ -1943,6 +2016,7 @@ void LightmapGI::set_light_data(const Ref<LightmapGIData> &p_data) {
 		}
 		light_data->update_shadowmask_mode(shadowmask_mode);
 		light_data->update_specular_intensity(specular_intensity);
+		light_data->update_static_light_specular(static_light_specular);
 	}
 
 	update_gizmos();
@@ -2163,6 +2237,105 @@ void LightmapGI::set_specular_intensity(float p_strength) {
 	}
 }
 
+void LightmapGI::set_static_shadowmask(bool p_enable) {
+	static_shadowmask = p_enable;
+}
+
+bool LightmapGI::is_static_shadowmask_enabled() const {
+	return static_shadowmask;
+}
+
+HashMap<Light3D *, int> LightmapGI::_assign_shadowmask_channels(const Vector<LightsFound> &p_lights) const {
+	struct Entry {
+		Light3D *light = nullptr;
+		String path;
+		Vector3 pos;
+		float range = 0.0f;
+		bool directional = false;
+		int channel = -1;
+		bool operator<(const Entry &p_other) const { return path < p_other.path; }
+	};
+	Vector<Entry> entries;
+	for (int i = 0; i < p_lights.size(); i++) {
+		Light3D *light = p_lights[i].light;
+		if (light->is_editor_only() || light->get_bake_mode() != Light3D::BAKE_STATIC) {
+			continue;
+		}
+		if (!Object::cast_to<DirectionalLight3D>(light) && !Object::cast_to<OmniLight3D>(light) && !Object::cast_to<SpotLight3D>(light)) {
+			continue;
+		}
+		Entry e;
+		e.light = light;
+		e.path = String(light->get_path());
+		e.pos = p_lights[i].xform.origin;
+		e.range = light->get_param(Light3D::PARAM_RANGE);
+		e.directional = Object::cast_to<DirectionalLight3D>(light) != nullptr;
+		entries.push_back(e);
+	}
+	entries.sort();
+
+	const int max_channel = 8;
+	int unassigned = 0;
+	for (int i = 0; i < entries.size(); i++) {
+		bool used[max_channel + 1] = {};
+		for (int j = 0; j < i; j++) {
+			if (entries[j].channel < 0) {
+				continue;
+			}
+			bool overlap = entries[i].directional || entries[j].directional || entries[i].pos.distance_to(entries[j].pos) < entries[i].range + entries[j].range;
+			if (overlap) {
+				used[entries[j].channel] = true;
+			}
+		}
+		for (int c = 1; c <= max_channel; c++) {
+			if (!used[c]) {
+				entries.write[i].channel = c;
+				break;
+			}
+		}
+		if (entries[i].channel < 0) {
+			unassigned++;
+		}
+	}
+	if (unassigned > 0) {
+		WARN_PRINT(vformat("LightmapGI: %d static lights overlap more than %d others and got no shadow mask channel, fallback to the lightmap visibility estimation.", unassigned, max_channel));
+	}
+
+	HashMap<Light3D *, int> result;
+	for (int i = 0; i < entries.size(); i++) {
+		if (entries[i].channel >= 0) {
+			result[entries[i].light] = entries[i].channel;
+		}
+	}
+	return result;
+}
+
+void LightmapGI::_apply_shadowmask_channels() {
+	if (light_data.is_null() || !is_inside_tree()) {
+		return;
+	}
+	const Dictionary channels = light_data->get_shadowmask_light_channels();
+	for (const KeyValue<Variant, Variant> &kv : channels) {
+		Node *node = get_node_or_null(NodePath(kv.key));
+		Light3D *light = Object::cast_to<Light3D>(node);
+		if (light) {
+			light->set_shadowmask_channel(kv.value);
+		}
+	}
+}
+
+float LightmapGI::get_static_light_specular() const {
+	return static_light_specular;
+}
+
+void LightmapGI::set_static_light_specular(float p_strength) {
+	static_light_specular = p_strength;
+
+	if (light_data.is_valid()) {
+		light_data->update_static_light_specular(p_strength);
+	}
+}
+
 PackedStringArray LightmapGI::get_configuration_warnings() const {
 	PackedStringArray warnings = VisualInstance3D::get_configuration_warnings();
 
@@ -2292,6 +2465,10 @@ void LightmapGI::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_specular_intensity", "specular_intensity"), &LightmapGI::set_specular_intensity);
 	ClassDB::bind_method(D_METHOD("get_specular_intensity"), &LightmapGI::get_specular_intensity);
+	ClassDB::bind_method(D_METHOD("set_static_light_specular", "static_light_specular"), &LightmapGI::set_static_light_specular);
+	ClassDB::bind_method(D_METHOD("get_static_light_specular"), &LightmapGI::get_static_light_specular);
+	ClassDB::bind_method(D_METHOD("set_static_shadowmask", "enable"), &LightmapGI::set_static_shadowmask);
+	ClassDB::bind_method(D_METHOD("is_static_shadowmask_enabled"), &LightmapGI::is_static_shadowmask_enabled);
 
 	//	ClassDB::bind_method(D_METHOD("bake", "from_node"), &LightmapGI::bake, DEFVAL(Variant()));
 
@@ -2303,6 +2480,8 @@ void LightmapGI::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "bounce_indirect_energy", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_bounce_indirect_energy", "get_bounce_indirect_energy");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "directional"), "set_directional", "is_directional");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "specular_intensity", PROPERTY_HINT_RANGE, "0,10,0.01"), "set_specular_intensity", "get_specular_intensity");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "static_light_specular", PROPERTY_HINT_RANGE, "0,4,0.01"), "set_static_light_specular", "get_static_light_specular");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "static_shadowmask"), "set_static_shadowmask", "is_static_shadowmask_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shadowmask_mode", PROPERTY_HINT_ENUM, "None,Replace,Overlay"), "set_shadowmask_mode", "get_shadowmask_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_texture_for_bounces"), "set_use_texture_for_bounces", "is_using_texture_for_bounces");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "interior"), "set_interior", "is_interior");

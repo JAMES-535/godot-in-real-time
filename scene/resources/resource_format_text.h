@@ -186,6 +186,14 @@ class ResourceFormatSaverTextInstance {
 
 	HashSet<Ref<Resource>> resource_set;
 	List<Ref<Resource>> saved_resources;
+
+	struct FindStackEntry {
+		Ref<Resource> resource;
+		StringName property;
+	};
+	LocalVector<FindStackEntry> find_stack;
+	HashSet<Ref<Resource>> find_in_progress;
+	bool loop_reported = false;
 	HashMap<Ref<Resource>, String> external_resources;
 	HashMap<Ref<Resource>, String> internal_resources;
 	bool use_compat = true;

@@ -115,7 +115,12 @@ protected:
 	AHashMap<StringName, Property> self_property_map;
 	LocalVector<const PropertyInfo *> ordered_self_properties;
 
+	// Extension classes may replace an inherited member with their own of the same kind
+	bool allow_inherited_overrides = false;
+	bool _can_override(const StringName &p_name, Property::Type p_type) const;
+
 public:
+	void set_allow_inherited_overrides(bool p_allow) { allow_inherited_overrides = p_allow; }
 	GDType(const GDType *p_super_type, StringName p_name);
 	~GDType();
 

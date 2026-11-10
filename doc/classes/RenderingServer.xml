@@ -6289,6 +6289,15 @@
 		<constant name="RENDERING_INFO_PIPELINE_COMPILATIONS_SPECIALIZATION" value="10" enum="RenderingInfo">
 			Number of pipeline compilations that were triggered to optimize the current scene. These compilations are done in the background and should not cause any stutters whatsoever.
 		</constant>
+		<constant name="RENDERING_INFO_MESH_STREAMING_RESIDENT_MEM" value="11" enum="RenderingInfo">
+			Bytes of streamed mesh data currently resident in video memory
+		</constant>
+		<constant name="RENDERING_INFO_MESH_STREAMING_FULL_MEM" value="12" enum="RenderingInfo">
+			Bytes all streamed meshes would occupy in video memory at full detail
+		</constant>
+		<constant name="RENDERING_INFO_MESH_STREAMING_RAM_MEM" value="13" enum="RenderingInfo">
+			Bytes of RAM held by the compressed copies of streamed meshes
+		</constant>
 		<constant name="PIPELINE_SOURCE_CANVAS" value="0" enum="PipelineSource">
 			Pipeline compilation that was triggered by the 2D canvas renderer.
 		</constant>

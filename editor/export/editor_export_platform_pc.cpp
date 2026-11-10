@@ -66,6 +66,9 @@ void EditorExportPlatformPC::get_export_options(List<ExportOption> *r_options) c
 
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "texture_format/s3tc_bptc"), true));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "texture_format/etc2_astc"), false));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "binary_format/pck_compression", PROPERTY_HINT_ENUM, "Disabled:0,Fast (zstd 3):3,Balanced (zstd 9):9,Smallest (zstd 19):19"), 0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "texture_format/size_limit", PROPERTY_HINT_ENUM, "Disabled:0,256:256,512:512,1024:1024,2048:2048,4096:4096,8192:8192"), 0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "texture_format/size_limit_exclude", PROPERTY_HINT_PLACEHOLDER_TEXT, "res://models/hero/*, *_UI.png"), ""));
 
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "shader_baker/enabled"), false));
 }

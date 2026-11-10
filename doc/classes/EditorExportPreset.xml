@@ -187,6 +187,8 @@
 		</constant>
 		<constant name="EXPORT_CUSTOMIZED" value="4" enum="ExportFilter">
 		</constant>
+		<constant name="EXPORT_ALL_EXCEPT_ORPHANS" value="5" enum="ExportFilter">
+		</constant>
 		<constant name="MODE_FILE_NOT_CUSTOMIZED" value="0" enum="FileExportMode">
 		</constant>
 		<constant name="MODE_FILE_STRIP" value="1" enum="FileExportMode">

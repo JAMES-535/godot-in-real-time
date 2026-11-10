@@ -54,6 +54,7 @@
 			<param index="0" name="normal_merge_angle" type="float" />
 			<param index="1" name="normal_split_angle" type="float" />
 			<param index="2" name="bone_transform_array" type="Array" />
+			<param index="3" name="flags" type="int" default="0" />
 			<description>
 				Generates all lods for this ImporterMesh.
 				[param normal_merge_angle] is in degrees and used in the same way as the importer settings in [code]lods[/code].
@@ -210,4 +211,12 @@
 			</description>
 		</method>
 	</methods>
+	<constants>
+		<constant name="LOD_FLAG_LOCK_BORDER" value="1" enum="LODFlags">
+			Keep the geometric boundary of each surface intact in every LOD
+		</constant>
+		<constant name="LOD_FLAG_PERMISSIVE" value="2" enum="LODFlags">
+			Allow edge collapses across attribute seams
+		</constant>
+	</constants>
 </class>

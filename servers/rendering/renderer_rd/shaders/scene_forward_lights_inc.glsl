@@ -457,15 +457,37 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 bool subtractive_light_mode = false;
 float subtractive_lightmap_luma = 0.0;
 hvec3 subtractive_light = hvec3(0.0);
+vec3 subtractive_lightmap_dir = vec3(0.0);
+float subtractive_directionality = 0.0;
+float subtractive_specular = 0.0;
+float subtractive_expected_luma = 0.0;
+hvec3 subtractive_specular_acc = hvec3(0.0);
+hvec3 subtractive_light_exact = hvec3(0.0);
+vec3 subtractive_mask[3] = vec3[3](vec3(1.0), vec3(1.0), vec3(1.0));
+int subtractive_mask_channels = 0;
+bool subtractive_exact_light = false;
+
+float subtractive_visibility(hvec3 color, half attenuation, hvec3 normal, hvec3 light_dir, hvec3 albedo, int mask_channel, out hvec3 direct) {
+	half ndotl = max(dot(normal, light_dir), half(0.0));
+	direct = color * attenuation * ndotl * half(1.0 / M_PI); // Lambert irradiance, what the bake stored.
+	float direct_luma = dot(vec3(direct * albedo), vec3(0.2126, 0.7152, 0.0722));
+	subtractive_exact_light = false;
+	if (direct_luma <= 1e-5) {
+		return 0.0;
+	}
+	if (mask_channel > 0 && mask_channel < subtractive_mask_channels) {
+		// This lights visibility was baked into a mask channel
+		subtractive_exact_light = true;
+		return subtractive_mask[mask_channel / 3][mask_channel % 3];
+	}
+	subtractive_expected_luma += direct_luma;
+	float agree = smoothstep(-0.3, 0.5, dot(vec3(light_dir), subtractive_lightmap_dir));
+	return mix(1.0, agree, subtractive_directionality);
+}
 
 void subtractive_accumulate(hvec3 color, half attenuation, half shadow, hvec3 normal, hvec3 light_dir, hvec3 albedo) {
-	half ndotl = max(dot(normal, light_dir), half(0.0));
-	hvec3 direct = color * attenuation * ndotl * half(1.0 / M_PI); // Lambert irradiance, what the bake stored.
-	float direct_luma = dot(vec3(direct * albedo), vec3(0.2126, 0.7152, 0.0722));
-	if (direct_luma <= 1e-5) {
-		return;
-	}
-	float visible = clamp(subtractive_lightmap_luma / direct_luma, 0.0, 1.0);
+	hvec3 direct;
+	float visible = subtractive_visibility(color, attenuation, normal, light_dir, albedo, -1, direct);
 	subtractive_light += direct * (half(1.0) - shadow) * half(visible);
 }
 
@@ -744,11 +766,23 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	}
 
 	vec3 light_rel_vec_norm = light_rel_vec / light_length;
+	half specular_amount = half(omni_lights.data[idx].specular_amount);
+	hvec3 diffuse_before = diffuse_light;
+	hvec3 specular_before = specular_light;
 	if (subtractive_light_mode) {
-		subtractive_accumulate(hvec3(color), omni_attenuation, shadow, normal, hvec3(light_rel_vec_norm), albedo);
-		return;
+		hvec3 direct;
+		float visible = subtractive_visibility(hvec3(color), omni_attenuation, normal, hvec3(light_rel_vec_norm), albedo, int(omni_lights.data[idx].shadowmask_channel), direct);
+		if (subtractive_exact_light) {
+			subtractive_light_exact += direct * (half(1.0) - shadow) * half(visible);
+		} else {
+			subtractive_light += direct * (half(1.0) - shadow) * half(visible);
+		}
+		if (subtractive_specular <= 0.0 || visible <= 0.001) {
+			return;
+		}
+		specular_amount *= half(visible * subtractive_specular);
 	}
-	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, omni_attenuation * shadow, f0, roughness, metallic, half(omni_lights.data[idx].specular_amount), albedo, alpha, screen_uv, energy_compensation,
+	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, omni_attenuation * shadow, f0, roughness, metallic, specular_amount, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 			backlight,
 #endif
@@ -769,6 +803,13 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 			diffuse_light,
 			specular_light);
+	if (subtractive_light_mode) {
+		diffuse_light = diffuse_before;
+		if (!subtractive_exact_light) {
+			subtractive_specular_acc += specular_light - specular_before;
+			specular_light = specular_before;
+		}
+	}
 }
 
 vec2 normal_to_panorama(vec3 n) {
@@ -950,11 +991,23 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		}
 	}
 
+	half specular_amount = half(spot_lights.data[idx].specular_amount);
+	hvec3 diffuse_before = diffuse_light;
+	hvec3 specular_before = specular_light;
 	if (subtractive_light_mode) {
-		subtractive_accumulate(hvec3(color), spot_attenuation, shadow, normal, hvec3(light_rel_vec_norm), albedo);
-		return;
+		hvec3 direct;
+		float visible = subtractive_visibility(hvec3(color), spot_attenuation, normal, hvec3(light_rel_vec_norm), albedo, int(spot_lights.data[idx].shadowmask_channel), direct);
+		if (subtractive_exact_light) {
+			subtractive_light_exact += direct * (half(1.0) - shadow) * half(visible);
+		} else {
+			subtractive_light += direct * (half(1.0) - shadow) * half(visible);
+		}
+		if (subtractive_specular <= 0.0 || visible <= 0.001) {
+			return;
+		}
+		specular_amount *= half(visible * subtractive_specular);
 	}
-	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, spot_attenuation * shadow, f0, roughness, metallic, half(spot_lights.data[idx].specular_amount), albedo, alpha, screen_uv, energy_compensation,
+	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, spot_attenuation * shadow, f0, roughness, metallic, specular_amount, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 			backlight,
 #endif
@@ -975,6 +1028,13 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 
 			diffuse_light, specular_light);
+	if (subtractive_light_mode) {
+		diffuse_light = diffuse_before;
+		if (!subtractive_exact_light) {
+			subtractive_specular_acc += specular_light - specular_before;
+			specular_light = specular_before;
+		}
+	}
 }
 
 // implementation of area lights with Linearly Transformed Cosines (LTC): https://eheitzresearch.wordpress.com/415-2/

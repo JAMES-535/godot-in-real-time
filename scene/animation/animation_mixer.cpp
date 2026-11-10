@@ -2300,7 +2300,14 @@ void AnimationMixer::reset() {
 	ERR_FAIL_COND(reset_anim.is_null());
 
 	Node *root_node_object = get_node_or_null(root_node);
-	ERR_FAIL_NULL(root_node_object);
+	if (!root_node_object) {
+		const Node *scene_root = this;
+		while (scene_root->get_owner()) {
+			scene_root = scene_root->get_owner();
+		}
+		const String where = scene_root == this ? String(get_name()) : vformat("%s (in %s)", String(scene_root->get_path_to(this)), scene_root->get_scene_file_path().is_empty() ? String(scene_root->get_name()) : scene_root->get_scene_file_path());
+		ERR_FAIL_MSG(vformat("Can't apply the RESET animation of %s \"%s\": its Root Node \"%s\" doesn't point to a node. Fix its Root Node property (or turn off Reset On Save on it).", get_class(), where, String(root_node)));
+	}
 
 	AnimationPlayer *aux_player = memnew(AnimationPlayer);
 	root_node_object->add_child(aux_player);

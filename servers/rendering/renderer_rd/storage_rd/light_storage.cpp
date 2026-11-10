@@ -339,6 +339,16 @@ uint32_t LightStorage::light_get_shadow_caster_mask(RID p_light) const {
 	return light->shadow_caster_mask;
 }
 
+void LightStorage::light_set_shadowmask_channel(RID p_light, int p_channel) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+
+	light->shadowmask_channel = p_channel;
+
+	light->version++;
+	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
+}
+
 void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
@@ -623,6 +633,13 @@ void LightStorage::light_instance_set_shadow_transform(RID p_light_instance, con
 	light_instance->shadow_transform[p_pass].uv_scale = p_uv_scale;
 }
 
+void LightStorage::light_instance_set_shadow_empty(RID p_light_instance, bool p_empty) {
+	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	ERR_FAIL_NULL(light_instance);
+
+	light_instance->shadow_empty = p_empty;
+}
+
 void LightStorage::light_instance_mark_visible(RID p_light_instance) {
 	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
 	ERR_FAIL_NULL(light_instance);
@@ -778,7 +795,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				light_data.size = 1.0 - Math::cos(Math::deg_to_rad(size)); //angle to cosine offset
 
-				light_data.shadow_opacity = (p_using_shadows && light->shadow)
+				light_data.shadow_opacity = (p_using_shadows && light->shadow && !light_instance->shadow_empty)
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
 
@@ -798,6 +815,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				}
 
 				light_data.bake_mode = light->bake_mode;
+				light_data.shadowmask_channel = float(light->shadowmask_channel);
 
 				if (light_data.shadow_opacity > 0.001) {
 					RSE::LightDirectionalShadowMode smode = light->directional_shadow_mode;
@@ -1056,6 +1074,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		light_data.specular_amount = light->param[RSE::LIGHT_PARAM_SPECULAR] * 2.0;
 		light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
 		light_data.bake_mode = light->bake_mode;
+		light_data.shadowmask_channel = float(light->shadowmask_channel);
 
 		float radius = MAX(0.001, light->param[RSE::LIGHT_PARAM_RANGE]);
 		light_data.inv_radius = 1.0 / radius;
@@ -1144,7 +1163,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				p_using_shadows &&
 				owns_shadow_atlas(p_shadow_atlas) &&
 				shadow_atlas_owns_light_instance(p_shadow_atlas, light_instance->self) &&
-				light->shadow;
+				light->shadow &&
+				!light_instance->shadow_empty;
 
 		bool in_shadow_range = true;
 		if (needs_shadow && light->distance_fade) {
@@ -2273,13 +2293,13 @@ void LightStorage::lightmap_tap_sh_light(RID p_lightmap, const Vector3 &p_point,
 }
 
 bool LightStorage::lightmap_is_interior(RID p_lightmap) const {
-	const Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+	Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
 	ERR_FAIL_NULL_V(lm, false);
 	return lm->interior;
 }
 
 AABB LightStorage::lightmap_get_aabb(RID p_lightmap) const {
-	const Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+	Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
 	ERR_FAIL_NULL_V(lm, AABB());
 	return lm->bounds;
 }
@@ -2354,6 +2374,34 @@ void LightStorage::lightmap_set_specular_intensity(RID p_lightmap, float p_inten
 	ERR_FAIL_NULL(lm);
 
 	lm->specular_intensity = p_intensity;
+}
+
+int LightStorage::lightmap_get_shadowmask_layers(RID p_lightmap) {
+	Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+	ERR_FAIL_NULL_V(lm, 0);
+
+	return lm->shadowmask_layers;
+}
+
+void LightStorage::lightmap_set_shadowmask_layers(RID p_lightmap, int p_layers) {
+	Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+	ERR_FAIL_NULL(lm);
+
+	lm->shadowmask_layers = p_layers;
+}
+
+float LightStorage::lightmap_get_static_light_specular(RID p_lightmap) {
+	Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+	ERR_FAIL_NULL_V(lm, 0.0f);
+
+	return lm->static_light_specular;
+}
+
+void LightStorage::lightmap_set_static_light_specular(RID p_lightmap, float p_intensity) {
+	Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+	ERR_FAIL_NULL(lm);
+
+	lm->static_light_specular = p_intensity;
 }
 
 /* LIGHTMAP INSTANCE */

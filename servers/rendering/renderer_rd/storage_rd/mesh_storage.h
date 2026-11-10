@@ -30,6 +30,10 @@
 
 #pragma once
 
+#include "core/object/worker_thread_pool.h"
+#include "core/os/mutex.h"
+
+#include <atomic>
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
@@ -73,6 +77,8 @@ private:
 	RID mesh_default_rd_buffers[DEFAULT_RD_BUFFER_MAX];
 
 	struct MeshInstance;
+
+	struct PendingDecode; // Mesh streaming
 
 	struct Mesh {
 		struct Surface {
@@ -125,6 +131,34 @@ private:
 
 			LOD *lods = nullptr;
 			uint32_t lod_count = 0;
+
+			bool streamed = false;
+			bool vertex_padding = false;
+			bool index_16 = false;
+			uint32_t position_stride = 0;
+			uint32_t normal_stride = 0;
+			uint32_t attribute_stride = 0;
+			uint32_t resident_vertex_count = 0;
+			uint32_t resident_lod = 0;
+			uint64_t last_wanted_msec = 0;
+			uint32_t *lod_vertex_counts = nullptr;
+			mutable std::atomic<uint32_t> wanted_lod{ UINT32_MAX };
+			uint32_t target_lod = 0;
+			bool drawn_this_frame = false;
+			Vector<uint8_t> cpu_positions;
+			Vector<uint8_t> cpu_normals;
+			Vector<uint8_t> cpu_attributes;
+			Vector<uint8_t> cpu_index;
+			Vector<Vector<uint8_t>> cpu_lod_index;
+			Vector<bool> cpu_lod_index_encoded;
+			bool cpu_positions_encoded = false;
+			bool cpu_normals_encoded = false;
+			bool cpu_attributes_encoded = false;
+			bool cpu_index_encoded = false;
+			bool cpu_any_lod_encoded = false;
+			uint64_t cpu_bytes = 0; // RAM held by the copy
+			PendingDecode *pending = nullptr;
+			String debug_name;
 
 			AABB aabb;
 
@@ -213,6 +247,63 @@ private:
 	RD::VertexFormatID _mesh_surface_generate_vertex_format(uint64_t p_surface_format, uint64_t p_input_mask, bool p_instanced_surface, bool p_input_motion_vectors, bool p_point_size_emulated, uint32_t &r_position_stride);
 	void _mesh_surface_generate_version_for_input_mask(Mesh::Surface::Version &v, Mesh::Surface *s, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, MeshInstance::Surface *mis = nullptr, uint32_t p_current_buffer = 0, uint32_t p_previous_buffer = 0);
 	void _mesh_surface_clear(Mesh *p_mesh, int p_surface);
+
+	// mesh streaming
+	struct {
+		bool enabled = false;
+		bool compress = true;
+		uint32_t min_vertices = 1024;
+		uint32_t max_ops_per_frame = 16;
+		uint64_t max_bytes_per_frame = 32ull * 1024 * 1024;
+		uint64_t release_after_msec = 10000;
+		uint64_t ram_budget_bytes = 2048ull * 1024 * 1024;
+		uint64_t vram_budget_bytes = 0;
+	} mesh_streaming;
+	struct MeshStreamingRaw {
+		Vector<uint8_t> positions;
+		Vector<uint8_t> normals;
+		Vector<uint8_t> attributes;
+		Vector<uint8_t> index;
+		Vector<Vector<uint8_t>> lod_index;
+	};
+	struct PendingDecode {
+		Mesh::Surface *s = nullptr; // render thread only
+		uint32_t lod = 0;
+		WorkerThreadPool::TaskID task = WorkerThreadPool::INVALID_TASK_ID;
+		uint32_t vertex_count = 0, index_count = 0, lod_count = 0;
+		uint32_t position_stride = 0, normal_stride = 0, attribute_stride = 0;
+		bool index_16 = false;
+		Vector<uint8_t> cpu_positions, cpu_normals, cpu_attributes, cpu_index;
+		Vector<Vector<uint8_t>> cpu_lod_index;
+		Vector<bool> cpu_lod_index_encoded;
+		LocalVector<uint32_t> lod_index_counts;
+		bool cpu_positions_encoded = false, cpu_normals_encoded = false, cpu_attributes_encoded = false, cpu_index_encoded = false;
+		MeshStreamingRaw raw;
+		bool ok = false;
+	};
+
+	LocalVector<PendingDecode *> orphaned_decodes;
+	Mutex streamed_surfaces_mutex;
+	LocalVector<Mesh::Surface *> streamed_surfaces;
+	uint64_t mesh_streaming_resident_bytes = 0;
+	uint64_t mesh_streaming_full_bytes = 0;
+	uint64_t mesh_streaming_ram_bytes = 0;
+	uint64_t mesh_streaming_settings_checked_msec = 0;
+	void _mesh_streaming_load_settings(bool p_initial);
+	bool _mesh_streaming_store_vertex_block(const uint8_t *p_src, uint32_t p_count, uint32_t p_stride, Vector<uint8_t> &r_dst) const;
+	bool _mesh_streaming_store_index_block(const Vector<uint8_t> &p_src, uint32_t p_index_count, bool p_index_16, Vector<uint8_t> &r_dst) const;
+	static bool _mesh_streaming_load_vertex_block(const Vector<uint8_t> &p_stored, bool p_encoded, uint32_t p_count, uint32_t p_stride, Vector<uint8_t> &r_raw);
+	static bool _mesh_streaming_load_index_block(const Vector<uint8_t> &p_stored, bool p_encoded, uint32_t p_index_count, bool p_index_16, Vector<uint8_t> &r_raw);
+	bool _mesh_surface_load_raw(const Mesh::Surface *s, MeshStreamingRaw &r_raw) const;
+	static void _mesh_streaming_decode_task(void *p_user);
+	uint64_t _mesh_surface_set_resident_lod(Mesh::Surface *s, uint32_t p_lod, const MeshStreamingRaw *p_raw);
+	void _mesh_surface_cancel_pending(Mesh::Surface *s);
+	void _mesh_streaming_reap_orphans();
+	void _mesh_surface_unstream(RID p_mesh, Mesh::Surface *s);
+	static void _mesh_surface_unstream_deferred(RID p_mesh, int p_surface);
+	void _mesh_streaming_free_rid(RID p_rid, const Mesh::Surface *s, const char *p_what);
+	uint64_t _mesh_surface_resident_bytes(const Mesh::Surface *s, uint32_t p_lod) const;
+	void _mesh_surface_free_vertex_arrays(Mesh::Surface *s);
 
 	void _mesh_instance_clear(MeshInstance *mi);
 	void _mesh_instance_add_surface(MeshInstance *mi, Mesh *mesh, uint32_t p_surface);
@@ -377,6 +468,12 @@ public:
 	/// Return stride
 	virtual void mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) override;
 
+	void mesh_streaming_update();
+	void mesh_streaming_make_resident(RID p_mesh);
+	uint64_t mesh_streaming_get_resident_bytes() const { return mesh_streaming_resident_bytes; }
+	uint64_t mesh_streaming_get_full_bytes() const { return mesh_streaming_full_bytes; }
+	uint64_t mesh_streaming_get_ram_bytes() const { return mesh_streaming_ram_bytes; }
+
 	virtual int mesh_get_blend_shape_count(RID p_mesh) const override;
 
 	virtual void mesh_set_blend_shape_mode(RID p_mesh, RSE::BlendShapeMode p_mode) override;
@@ -406,6 +503,7 @@ public:
 	virtual void mesh_set_shadow_mesh(RID p_mesh, RID p_shadow_mesh) override;
 
 	virtual void mesh_set_path(RID p_mesh, const String &p_path) override;
+	void _mesh_surface_set_debug_name(Mesh *p_mesh, uint32_t p_surface);
 	virtual String mesh_get_path(RID p_mesh) const override;
 
 	virtual void mesh_clear(RID p_mesh) override;
@@ -482,6 +580,13 @@ public:
 		return s->uv_scale;
 	}
 
+	// Feedback for streaming
+	static _FORCE_INLINE_ void _mesh_surface_record_wanted_lod(const Mesh::Surface *s, uint32_t p_lod) {
+		uint32_t wanted = s->wanted_lod.load(std::memory_order_relaxed);
+		while (p_lod < wanted && !s->wanted_lod.compare_exchange_weak(wanted, p_lod, std::memory_order_relaxed)) {
+		}
+	}
+
 	_FORCE_INLINE_ uint32_t mesh_surface_get_lod(void *p_surface, float p_model_scale, float p_distance_threshold, float p_mesh_lod_threshold, uint32_t &r_index_count) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 
@@ -494,16 +599,28 @@ public:
 			}
 			current_lod = i;
 		}
-		if (current_lod == -1) {
-			return 0;
-		} else {
-			r_index_count = s->lods[current_lod].index_count;
-			return current_lod + 1;
+		uint32_t lod = current_lod == -1 ? 0 : uint32_t(current_lod + 1);
+		if (s->streamed) {
+			_mesh_surface_record_wanted_lod(s, lod);
+			if (lod < s->resident_lod) {
+				lod = s->resident_lod; // Not uploaded yet
+			}
 		}
+		if (lod > 0) {
+			r_index_count = s->lods[lod - 1].index_count;
+		}
+		return lod;
 	}
 
 	_FORCE_INLINE_ RID mesh_surface_get_index_array(void *p_surface, uint32_t p_lod) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+
+		if (s->streamed) {
+			_mesh_surface_record_wanted_lod(s, p_lod);
+			if (p_lod < s->resident_lod) {
+				p_lod = s->resident_lod;
+			}
+		}
 
 		if (p_lod == 0) {
 			return s->index_array;
@@ -523,6 +640,12 @@ public:
 			if (s->versions[i].input_mask != p_input_mask || s->versions[i].input_motion_vectors != p_input_motion_vectors || s->versions[i].point_size_emulated != p_point_size_emulated) {
 				// Find the version that matches the inputs required.
 				continue;
+			}
+
+			if (s->streamed && !RD::get_singleton()->vertex_array_is_valid(s->versions[i].vertex_array)) {
+				// Streamed surfaces recreate their buffers
+				ERR_PRINT_ONCE("Mesh streaming: stale vertex array in version cache, rebuilding (please report).");
+				_mesh_surface_generate_version_for_input_mask(s->versions[i], s, p_input_mask, p_input_motion_vectors, p_point_size_emulated);
 			}
 
 			//we have this version, hooray

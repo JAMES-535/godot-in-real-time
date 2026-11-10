@@ -1106,7 +1106,7 @@ void ProjectExportDialog::_fill_resource_tree() {
 
 	EditorExportPreset::ExportFilter f = current->get_export_filter();
 
-	if (f == EditorExportPreset::EXPORT_ALL_RESOURCES) {
+	if (f == EditorExportPreset::EXPORT_ALL_RESOURCES || f == EditorExportPreset::EXPORT_ALL_EXCEPT_ORPHANS) {
 		return;
 	}
 
@@ -1769,6 +1769,7 @@ ProjectExportDialog::ProjectExportDialog() {
 	export_filter->add_item(TTRC("Export selected resources (and dependencies)"));
 	export_filter->add_item(TTRC("Export all resources in the project except resources checked below"));
 	export_filter->add_item(TTRC("Export as dedicated server"));
+	export_filter->add_item(TTRC("Export all resources except orphans (unreferenced files)"));
 	resources_vb->add_margin_child(TTRC("Export Mode:"), export_filter);
 	export_filter->connect(SceneStringName(item_selected), callable_mp(this, &ProjectExportDialog::_export_type_changed));
 

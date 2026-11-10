@@ -34,18 +34,21 @@
 #include "core/config/project_settings.h"
 #include "core/crypto/crypto_core.h"
 #include "core/extension/gdextension.h"
+#include "core/io/compression.h"
 #include "core/io/delta_encoding.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h" // PACK_HEADER_MAGIC, PACK_FORMAT_VERSION
 #include "core/io/image.h"
 #include "core/io/image_loader.h"
+#include "core/io/marshalls.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
 #include "core/io/resource_uid.h"
 #include "core/io/zip_io.h"
 #include "core/math/random_pcg.h"
 #include "core/object/class_db.h"
+#include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/os/shared_object.h"
 #include "core/string/translation.h"
@@ -61,6 +64,7 @@
 #include "editor/themes/editor_scale.h"
 #include "scene/gui/rich_text_label.h"
 #include "scene/main/node.h"
+#include "scene/resources/compressed_texture.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/resources/texture.h"
 
@@ -431,12 +435,150 @@ Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const 
 	return OK;
 }
 
+// PCK compression
+static constexpr uint32_t PCK_COMPRESSION_BLOCK_SIZE = 256 * 1024;
+
+struct PackCompressJob {
+	const uint8_t *src = nullptr;
+	uint64_t total = 0;
+	int level = 0;
+	Vector<uint8_t> *blocks = nullptr;
+	SafeFlag failed;
+};
+
+static void _pack_compress_block(void *p_userdata, uint32_t p_index) {
+	PackCompressJob *job = (PackCompressJob *)p_userdata;
+	const uint64_t begin = uint64_t(p_index) * PCK_COMPRESSION_BLOCK_SIZE;
+	const uint64_t length = begin < job->total ? MIN<uint64_t>(PCK_COMPRESSION_BLOCK_SIZE, job->total - begin) : 0;
+	Vector<uint8_t> &out = job->blocks[p_index];
+	const int64_t bound = Compression::get_max_compressed_buffer_size(MAX<int64_t>(int64_t(length), 1), Compression::MODE_ZSTD);
+	out.resize(bound);
+	const int64_t size = Compression::compress_zstd(out.ptrw(), bound, job->src + MIN(begin, job->total), int64_t(length), job->level);
+	if (size < 0) {
+		job->failed.set();
+		out.clear();
+		return;
+	}
+	out.resize(size);
+}
+
+static Vector<uint8_t> _compress_for_pack(const Vector<uint8_t> &p_data, int p_level) {
+	const uint64_t total = p_data.size();
+	if (total == 0 || total >= UINT32_MAX) {
+		//The stream stores the size as 32 bits
+		return Vector<uint8_t>();
+	}
+	// Same block layout as FileAccessCompressed
+	const uint32_t block_count = uint32_t(total / PCK_COMPRESSION_BLOCK_SIZE) + 1;
+	LocalVector<Vector<uint8_t>> blocks;
+	blocks.resize(block_count);
+
+	PackCompressJob job;
+	job.src = p_data.ptr();
+	job.total = total;
+	job.level = p_level;
+	job.blocks = blocks.ptr();
+	if (block_count <= 2) {
+		for (uint32_t i = 0; i < block_count; i++) {
+			_pack_compress_block(&job, i);
+		}
+	} else {
+		WorkerThreadPool::GroupID group = WorkerThreadPool::get_singleton()->add_native_group_task(&_pack_compress_block, &job, block_count, -1, true, SNAME("PCKCompress"));
+		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group);
+	}
+	if (job.failed.is_set()) {
+		return Vector<uint8_t>();
+	}
+
+	uint64_t out_size = 16 + uint64_t(block_count) * 4 + 4;
+	for (const Vector<uint8_t> &block : blocks) {
+		out_size += block.size();
+	}
+	if (out_size >= total) {
+		return Vector<uint8_t>();
+	}
+
+	Vector<uint8_t> out;
+	out.resize(out_size);
+	uint8_t *w = out.ptrw();
+	memcpy(w, "GCPF", 4);
+	encode_uint32(Compression::MODE_ZSTD, w + 4);
+	encode_uint32(PCK_COMPRESSION_BLOCK_SIZE, w + 8);
+	encode_uint32(uint32_t(total), w + 12);
+	uint64_t o = 16;
+	for (const Vector<uint8_t> &block : blocks) {
+		encode_uint32(uint32_t(block.size()), w + o);
+		o += 4;
+	}
+	for (const Vector<uint8_t> &block : blocks) {
+		memcpy(w + o, block.ptr(), block.size());
+		o += block.size();
+	}
+	memcpy(w + o, "GCPF", 4);
+	return out;
+}
+
+static bool _should_compress_for_pack(const String &p_path, const Vector<uint8_t> &p_data) {
+	if (p_data.size() < 4096 || uint64_t(p_data.size()) >= UINT32_MAX) {
+		return false;
+	}
+	if (memcmp(p_data.ptr(), "RSCC", 4) == 0) {
+		// Binary resource saved compressed
+		return false;
+	}
+	// Already compressed formats
+	static const char *skip_extensions[] = { "ogv", "webm", "mp4", "ogg", "oggvorbisstr", "mp3", "mp3str", "png", "jpg", "jpeg", "webp", "zip", "pck", "zst", "gz", nullptr };
+	const String ext = p_path.get_extension().to_lower();
+	for (int i = 0; skip_extensions[i] != nullptr; i++) {
+		if (ext == skip_extensions[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
 Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const SaveFileInfo &p_info, const Vector<uint8_t> &p_data) {
 	ERR_FAIL_COND_V_MSG(p_info.file_count < 1, ERR_PARAMETER_RANGE_ERROR, "Must select at least one file to export.");
 
 	PackData *pd = (PackData *)p_userdata;
 
 	const String simplified_path = simplify_path(p_info.path);
+
+	// MD5 of the original file
+	Vector<uint8_t> md5;
+	md5.resize(16);
+	CryptoCore::md5(p_data.ptr(), p_data.size(), md5.ptrw());
+
+	// The same content was already stored
+	const bool can_share = !pd->use_sparse_pck && !p_info.delta && p_data.size() >= 1024;
+	String content_key;
+	if (can_share) {
+		content_key = String::hex_encode_buffer(md5.ptr(), 16) + ":" + itos(p_data.size());
+		const SavedData *existing = pd->stored_by_content.getptr(content_key);
+		if (existing) {
+			SavedData sd = *existing;
+			sd.path_utf8 = simplified_path.trim_prefix("res://").utf8();
+			pd->file_ofs.push_back(sd);
+			pd->shared_count++;
+			pd->shared_bytes += p_data.size();
+			// This is an editor progress label describing the storing of a file
+			if (pd->ep->step(vformat(TTR("Storing File: %s"), p_info.path), 2 + p_info.file_index * 100 / p_info.file_count, false)) {
+				return ERR_SKIP;
+			}
+			return OK;
+		}
+	}
+
+	// Compress when its worth it
+	Vector<uint8_t> compressed;
+	if (pd->compression_level > 0 && !p_info.delta && _should_compress_for_pack(simplified_path, p_data)) {
+		compressed = _compress_for_pack(p_data, pd->compression_level);
+		if (!compressed.is_empty() && compressed.size() > p_data.size() - p_data.size() / 32) {
+			// If saves less than 3% its not worth decompressing at load
+			compressed.clear();
+		}
+	}
+	const Vector<uint8_t> &stored = compressed.is_empty() ? p_data : compressed;
 
 	Ref<FileAccess> ftmp;
 	if (pd->use_sparse_pck) {
@@ -448,11 +590,13 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 	SavedData sd;
 	sd.path_utf8 = simplified_path.trim_prefix("res://").utf8();
 	sd.ofs = (pd->use_sparse_pck) ? 0 : pd->f->get_position();
-	sd.size = p_data.size();
+	sd.size = stored.size();
 	sd.delta = p_info.delta;
-	RETURN_IF_ERROR(_encrypt_and_store_data(ftmp, p_preset, simplified_path, p_data, sd.encrypted));
+	sd.compressed = !compressed.is_empty();
+	sd.md5 = md5;
+	RETURN_IF_ERROR(_encrypt_and_store_data(ftmp, p_preset, simplified_path, stored, sd.encrypted));
 	if (!pd->use_sparse_pck) {
-		ERR_FAIL_COND_V(pd->f->get_position() - sd.ofs < (uint64_t)p_data.size(), ERR_FILE_CANT_WRITE);
+		ERR_FAIL_COND_V(pd->f->get_position() - sd.ofs < (uint64_t)stored.size(), ERR_FILE_CANT_WRITE);
 	}
 
 	if (!pd->use_sparse_pck) {
@@ -462,17 +606,15 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 		}
 	}
 
-	// Store MD5 of original file.
-	{
-		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
-		sd.md5.resize(16);
-		for (int i = 0; i < 16; i++) {
-			sd.md5.write[i] = hash[i];
-		}
-	}
-
 	pd->file_ofs.push_back(sd);
+	if (can_share) {
+		pd->stored_by_content[content_key] = sd;
+	}
+	pd->original_bytes += p_data.size();
+	pd->stored_bytes += stored.size();
+	if (sd.compressed) {
+		pd->compressed_count++;
+	}
 
 	// TRANSLATORS: This is an editor progress label describing the storing of a file.
 	if (pd->ep->step(vformat(TTR("Storing File: %s"), p_info.path), 2 + p_info.file_index * 100 / p_info.file_count, false)) {
@@ -634,6 +776,559 @@ Ref<EditorExportPreset> EditorExportPlatform::create_preset() {
 	}
 
 	return preset;
+}
+
+// Export-time texture size cap
+struct ExportTextureCapStats {
+	int capped = 0;
+	int skipped = 0;
+	int64_t bytes_before = 0;
+	int64_t bytes_after = 0;
+	Vector<String> skipped_paths;
+};
+
+static bool _export_texture_cap_excluded(const String &p_source_path, const String &p_filters) {
+	if (p_filters.strip_edges().is_empty()) {
+		return false;
+	}
+	for (String filter : p_filters.split(",", false)) {
+		filter = filter.strip_edges();
+		if (filter.is_empty()) {
+			continue;
+		}
+		if (!filter.begins_with("res://") && !filter.begins_with("*")) {
+			filter = "*" + filter;
+		}
+		if (p_source_path.matchn(filter)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void _export_texture_cap_fit(int p_w, int p_h, int p_limit, int &r_w, int &r_h) {
+	if (p_w >= p_h) {
+		r_w = p_limit;
+		r_h = MAX(1, int(int64_t(p_h) * p_limit / p_w));
+	} else {
+		r_h = p_limit;
+		r_w = MAX(1, int(int64_t(p_w) * p_limit / p_h));
+	}
+}
+
+static Vector<uint8_t> _export_texture_cap_ctex(const Vector<uint8_t> &p_data, int p_limit, const Ref<ConfigFile> &p_import, bool &r_skipped) {
+	r_skipped = false;
+	constexpr int64_t FILE_HEADER = 36;
+	constexpr int64_t IMAGE_HEADER = 16;
+	if (p_data.size() < FILE_HEADER + IMAGE_HEADER) {
+		return p_data;
+	}
+	const uint8_t *r = p_data.ptr();
+	if (r[0] != 'G' || r[1] != 'S' || r[2] != 'T' || r[3] != '2') {
+		return p_data;
+	}
+	const uint8_t *ih = r + FILE_HEADER;
+	const uint32_t data_format = decode_uint32(ih);
+	const int w = decode_uint16(ih + 4);
+	const int h = decode_uint16(ih + 6);
+	const uint32_t mipmaps = decode_uint32(ih + 8);
+	const uint32_t format_value = decode_uint32(ih + 12);
+	if (format_value >= Image::FORMAT_MAX || w <= 0 || h <= 0) {
+		return p_data;
+	}
+	if (w <= p_limit && h <= p_limit) {
+		return p_data;
+	}
+	const Image::Format format = Image::Format(format_value);
+	const uint8_t *payload = ih + IMAGE_HEADER;
+	const int64_t payload_size = p_data.size() - FILE_HEADER - IMAGE_HEADER;
+
+	Vector<uint8_t> new_payload;
+	int new_w = 0;
+	int new_h = 0;
+	uint32_t new_mipmaps = 0;
+
+	if (data_format == CompressedTexture2D::DATA_FORMAT_IMAGE) {
+		if (mipmaps > 0) {
+			if (Image::get_image_data_size(w, h, format, true) != payload_size) {
+				r_skipped = true;
+				return p_data;
+			}
+			int64_t ofs = 0;
+			uint32_t drop = 0;
+			int tw = w;
+			int th = h;
+			for (uint32_t i = 1; i <= mipmaps; i++) {
+				ofs = Image::get_image_mipmap_offset_and_dimensions(w, h, format, i, tw, th);
+				drop = i;
+				if (tw <= p_limit && th <= p_limit) {
+					break;
+				}
+			}
+			if (Image::get_image_data_size(tw, th, format, true) != payload_size - ofs || Image::get_image_required_mipmaps(tw, th, format) != int(mipmaps - drop)) {
+				r_skipped = true;
+				return p_data;
+			}
+			new_payload.resize(payload_size - ofs);
+			memcpy(new_payload.ptrw(), payload + ofs, new_payload.size());
+			new_w = tw;
+			new_h = th;
+			new_mipmaps = mipmaps - drop;
+		} else if (!Image::is_format_compressed(format)) {
+			if (Image::get_image_data_size(w, h, format, false) != payload_size) {
+				r_skipped = true;
+				return p_data;
+			}
+			Vector<uint8_t> pixels;
+			pixels.resize(payload_size);
+			memcpy(pixels.ptrw(), payload, payload_size);
+			Ref<Image> img = Image::create_from_data(w, h, false, format, pixels);
+			if (img.is_null() || img->is_empty()) {
+				r_skipped = true;
+				return p_data;
+			}
+			_export_texture_cap_fit(w, h, p_limit, new_w, new_h);
+			img->resize(new_w, new_h, Image::INTERPOLATE_CUBIC);
+			if (img->is_empty() || img->get_width() != new_w || img->get_height() != new_h || img->get_format() != format) {
+				r_skipped = true;
+				return p_data;
+			}
+			new_payload = img->get_data();
+		} else {
+			r_skipped = true;
+			return p_data;
+		}
+	} else if (data_format == CompressedTexture2D::DATA_FORMAT_PNG || data_format == CompressedTexture2D::DATA_FORMAT_WEBP) {
+		if (mipmaps != 0 || payload_size < 4) {
+			r_skipped = true;
+			return p_data;
+		}
+		const uint32_t size = decode_uint32(payload);
+		if (int64_t(size) + 4 > payload_size) {
+			r_skipped = true;
+			return p_data;
+		}
+		Vector<uint8_t> encoded;
+		encoded.resize(size);
+		memcpy(encoded.ptrw(), payload + 4, size);
+		const bool is_png = data_format == CompressedTexture2D::DATA_FORMAT_PNG;
+		Ref<Image> img;
+		if (is_png && Image::png_unpacker) {
+			img = Image::png_unpacker(encoded);
+		} else if (!is_png && Image::webp_unpacker) {
+			img = Image::webp_unpacker(encoded);
+		}
+		if (img.is_null() || img->is_empty() || img->is_compressed()) {
+			r_skipped = true;
+			return p_data;
+		}
+		_export_texture_cap_fit(img->get_width(), img->get_height(), p_limit, new_w, new_h);
+		img->resize(new_w, new_h, Image::INTERPOLATE_CUBIC);
+		Vector<uint8_t> packed;
+		if (is_png && Image::png_packer) {
+			packed = Image::png_packer(img);
+		} else if (!is_png) {
+			const bool lossy = p_import.is_valid() && int(p_import->get_value("params", "compress/mode", 0)) == 1;
+			if (lossy && Image::webp_lossy_packer) {
+				packed = Image::webp_lossy_packer(img, float(p_import->get_value("params", "compress/lossy_quality", 0.7)));
+			} else if (Image::webp_lossless_packer) {
+				packed = Image::webp_lossless_packer(img);
+			}
+		}
+		if (packed.is_empty()) {
+			r_skipped = true;
+			return p_data;
+		}
+		new_payload.resize(4 + packed.size());
+		encode_uint32(packed.size(), new_payload.ptrw());
+		memcpy(new_payload.ptrw() + 4, packed.ptr(), packed.size());
+		new_w = img->get_width();
+		new_h = img->get_height();
+		new_mipmaps = 0;
+	} else {
+		r_skipped = true;
+		return p_data;
+	}
+
+	if (new_w > 0xFFFF || new_h > 0xFFFF) {
+		r_skipped = true;
+		return p_data;
+	}
+
+	Vector<uint8_t> out;
+	out.resize(FILE_HEADER + IMAGE_HEADER + new_payload.size());
+	uint8_t *o = out.ptrw();
+	// Keep the original size in the header
+	memcpy(o, r, FILE_HEADER);
+	uint8_t *oh = o + FILE_HEADER;
+	encode_uint32(data_format, oh);
+	encode_uint16(new_w, oh + 4);
+	encode_uint16(new_h, oh + 6);
+	encode_uint32(new_mipmaps, oh + 8);
+	encode_uint32(format_value, oh + 12);
+	memcpy(oh + IMAGE_HEADER, new_payload.ptr(), new_payload.size());
+	return out;
+}
+
+static Vector<uint8_t> _export_texture_cap_stex(const Vector<uint8_t> &p_data, int p_limit, bool &r_skipped) {
+	r_skipped = false;
+	if (p_data.size() < 28) {
+		return p_data;
+	}
+	const uint8_t *r = p_data.ptr();
+	if (r[0] != 'G' || r[1] != 'S' || r[2] != 'T' || r[3] != 'F') {
+		return p_data;
+	}
+	const uint32_t w = decode_uint32(r + 8);
+	const uint32_t h = decode_uint32(r + 12);
+	const uint32_t data_size = decode_uint32(r + 16);
+	const uint32_t format_value = decode_uint32(r + 20);
+	const uint32_t num_mips = decode_uint32(r + 24);
+	if (w == 0 || h == 0 || num_mips > 16 || format_value >= Image::FORMAT_MAX) {
+		return p_data;
+	}
+	if (w <= uint32_t(p_limit) && h <= uint32_t(p_limit)) {
+		return p_data;
+	}
+	const int64_t table_ofs = 28;
+	const int64_t tail_ofs = table_ofs + int64_t(num_mips + 1) * 8;
+	const int64_t data_start = tail_ofs + 16;
+	if (p_data.size() < data_start + int64_t(data_size)) {
+		r_skipped = true;
+		return p_data;
+	}
+	if (num_mips == 0) {
+		r_skipped = true;
+		return p_data;
+	}
+
+	uint32_t drop = 0;
+	while (drop < num_mips && (MAX(1u, w >> drop) > uint32_t(p_limit) || MAX(1u, h >> drop) > uint32_t(p_limit))) {
+		drop++;
+	}
+	if (drop == 0) {
+		return p_data;
+	}
+
+	LocalVector<Pair<uint32_t, uint32_t>> mips;
+	mips.resize(num_mips + 1);
+	for (uint32_t i = 0; i <= num_mips; i++) {
+		mips[i].first = decode_uint32(r + table_ofs + i * 8);
+		mips[i].second = decode_uint32(r + table_ofs + i * 8 + 4);
+	}
+	const uint32_t base = mips[drop].first;
+	if (base > data_size) {
+		r_skipped = true;
+		return p_data;
+	}
+	const uint32_t new_num_mips = num_mips - drop;
+	const uint32_t new_w = MAX(1u, w >> drop);
+	const uint32_t new_h = MAX(1u, h >> drop);
+	const uint32_t new_data_size = data_size - base;
+
+	// The streaming LOD overrides count mips from the top
+	auto shift_lod = [drop](uint32_t v) -> uint32_t {
+		if (v == 0) {
+			return 0;
+		}
+		const int lod = MAX(0, int(v) - 1 - int(drop));
+		return uint32_t(lod + 1);
+	};
+
+	const int64_t new_header = 28 + int64_t(new_num_mips + 1) * 8 + 16;
+	Vector<uint8_t> out;
+	out.resize(new_header + new_data_size);
+	uint8_t *o = out.ptrw();
+	memcpy(o, r, 8);
+	encode_uint32(new_w, o + 8);
+	encode_uint32(new_h, o + 12);
+	encode_uint32(new_data_size, o + 16);
+	encode_uint32(format_value, o + 20);
+	encode_uint32(new_num_mips, o + 24);
+	for (uint32_t i = 0; i <= new_num_mips; i++) {
+		encode_uint32(mips[drop + i].first - base, o + 28 + i * 8);
+		encode_uint32(mips[drop + i].second, o + 28 + i * 8 + 4);
+	}
+	uint8_t *ot = o + 28 + int64_t(new_num_mips + 1) * 8;
+	// flags
+	encode_uint32(decode_uint32(r + tail_ofs), ot);
+	encode_uint32(shift_lod(decode_uint32(r + tail_ofs + 4)), ot + 4);
+	encode_uint32(shift_lod(decode_uint32(r + tail_ofs + 8)), ot + 8);
+	encode_uint32(decode_uint32(r + tail_ofs + 12), ot + 12);
+	memcpy(o + new_header, r + data_start + base, new_data_size);
+	return out;
+}
+
+static Vector<uint8_t> _export_imported_file_bytes(const String &p_imported_path, const String &p_source_path, const Ref<ConfigFile> &p_import, int p_limit, const String &p_exclude, ExportTextureCapStats &r_stats) {
+	Vector<uint8_t> data = FileAccess::get_file_as_bytes(p_imported_path);
+	if (p_limit <= 0 || data.is_empty()) {
+		return data;
+	}
+	const bool is_ctex = p_imported_path.ends_with(".ctex");
+	const bool is_stex = p_imported_path.ends_with(".stex");
+	if (!is_ctex && !is_stex) {
+		return data;
+	}
+	if (_export_texture_cap_excluded(p_source_path, p_exclude)) {
+		return data;
+	}
+	bool skipped = false;
+	Vector<uint8_t> out = is_ctex ? _export_texture_cap_ctex(data, p_limit, p_import, skipped) : _export_texture_cap_stex(data, p_limit, skipped);
+	if (skipped) {
+		r_stats.skipped++;
+		r_stats.skipped_paths.push_back(p_source_path);
+	} else if (out.size() != data.size()) {
+		r_stats.capped++;
+		r_stats.bytes_before += data.size();
+		r_stats.bytes_after += out.size();
+	}
+	return out;
+}
+
+static void _collect_file_deps(EditorFileSystemDirectory *p_dir, HashSet<String> &r_referenced) {
+	for (int i = 0; i < p_dir->get_subdir_count(); i++) {
+		_collect_file_deps(p_dir->get_subdir(i), r_referenced);
+	}
+	for (int i = 0; i < p_dir->get_file_count(); i++) {
+		for (const String &dep : p_dir->get_file_deps(i)) {
+			// Dependencies are stored raw
+			r_referenced.insert(dep);
+			for (const String &part : dep.split("::")) {
+				if (part.begins_with("uid://")) {
+					const ResourceUID::ID id = ResourceUID::get_singleton()->text_to_id(part);
+					if (id != ResourceUID::INVALID_ID && ResourceUID::get_singleton()->has_id(id)) {
+						r_referenced.insert(ResourceUID::get_singleton()->get_id_path(id));
+					}
+				} else if (part.contains("://")) {
+					r_referenced.insert(part);
+				}
+			}
+		}
+	}
+}
+
+
+static void _scan_text_for_resource_paths(const String &p_source, const Vector<uint8_t> &p_data, HashSet<String> &r_tokens, HashMap<String, String> &r_prefixes) {
+	const uint8_t *d = p_data.ptr();
+	const int64_t n = p_data.size();
+	for (int64_t i = 0; i + 6 < n; i++) {
+		if (d[i + 3] != ':' || d[i + 4] != '/' || d[i + 5] != '/') {
+			continue;
+		}
+		const bool is_res = d[i] == 'r' && d[i + 1] == 'e' && d[i + 2] == 's';
+		const bool is_uid = d[i] == 'u' && d[i + 1] == 'i' && d[i + 2] == 'd';
+		if (!is_res && !is_uid) {
+			continue;
+		}
+		if (i > 0 && ((d[i - 1] >= 'a' && d[i - 1] <= 'z') || (d[i - 1] >= 'A' && d[i - 1] <= 'Z') || (d[i - 1] >= '0' && d[i - 1] <= '9') || d[i - 1] == '_')) {
+			// Part of a longer identifier
+			continue;
+		}
+		// Inside quotes the path runs to the closing quote
+		const uint8_t quote = (i > 0 && (d[i - 1] == '"' || d[i - 1] == '\'' || d[i - 1] == '`')) ? d[i - 1] : 0;
+		int64_t end = i + 6;
+		bool dynamic = false;
+		while (end < n) {
+			const uint8_t c = d[end];
+			if (quote) {
+				if (c == quote || c == '\n' || c == '\r' || c == '\\') {
+					break;
+				}
+			} else if (c <= ' ' || c == '"' || c == '\'' || c == '`' || c == '(' || c == ')' || c == '[' || c == ']' || c == '}' || c == ',' || c == ';' || c == '<' || c == '>' || c == '|' || c == '\\' || c == '+') {
+				break;
+			}
+			if (c == '%' || c == '{' || c == '*') {
+				// format string
+				dynamic = true;
+				break;
+			}
+			end++;
+		}
+		String token = String::utf8((const char *)d + i, end - i);
+		i = end - 1;
+
+		const int sep = token.find("::");
+		if (sep >= 0) {
+			token = token.substr(0, sep);
+		}
+		if (is_uid) {
+			const ResourceUID::ID id = ResourceUID::get_singleton()->text_to_id(token);
+			if (id != ResourceUID::INVALID_ID && ResourceUID::get_singleton()->has_id(id)) {
+				r_tokens.insert(ResourceUID::get_singleton()->get_id_path(id));
+			}
+			continue;
+		}
+		// A string concatenated with something ends right before the operator or quote
+		if (dynamic) {
+			if (token.length() > 6 && !r_prefixes.has(token)) {
+				r_prefixes[token] = p_source;
+			}
+			continue;
+		}
+		r_tokens.insert(token);
+	}
+}
+
+static void _collect_text_references(EditorFileSystemDirectory *p_dir, HashSet<String> &r_tokens, HashMap<String, String> &r_prefixes, HashMap<String, String> &r_token_sources) {
+	for (int i = 0; i < p_dir->get_subdir_count(); i++) {
+		_collect_text_references(p_dir->get_subdir(i), r_tokens, r_prefixes, r_token_sources);
+	}
+	static const char *text_extensions[] = { "gd", "cs", "tscn", "tres", "gdshader", "gdshaderinc", "json", "cfg", "ini", "txt", "csv", "xml", "yaml", "yml", nullptr };
+	for (int i = 0; i < p_dir->get_file_count(); i++) {
+		const String path = p_dir->get_file_path(i);
+		const String ext = path.get_extension().to_lower();
+		bool is_text = false;
+		for (int k = 0; text_extensions[k] != nullptr && !is_text; k++) {
+			is_text = ext == text_extensions[k];
+		}
+		if (!is_text || path == "res://export_presets.cfg") {
+			continue;
+		}
+		const Vector<uint8_t> data = FileAccess::get_file_as_bytes(path);
+		if (data.is_empty()) {
+			continue;
+		}
+		HashSet<String> tokens;
+		_scan_text_for_resource_paths(path, data, tokens, r_prefixes);
+		for (const String &t : tokens) {
+			if (!r_tokens.has(t)) {
+				r_tokens.insert(t);
+				r_token_sources[t] = path;
+			}
+		}
+	}
+}
+
+static void _collect_all_files(EditorFileSystemDirectory *p_dir, HashSet<String> &r_files) {
+	for (int i = 0; i < p_dir->get_subdir_count(); i++) {
+		_collect_all_files(p_dir->get_subdir(i), r_files);
+	}
+	for (int i = 0; i < p_dir->get_file_count(); i++) {
+		if (p_dir->get_file_type(i) == "TextFile") {
+			continue;
+		}
+		r_files.insert(p_dir->get_file_path(i));
+	}
+}
+
+static void _collect_non_orphans(EditorFileSystemDirectory *p_dir, const HashSet<String> &p_referenced, const Vector<String> &p_prefixes, HashSet<String> &r_paths) {
+	for (int i = 0; i < p_dir->get_subdir_count(); i++) {
+		_collect_non_orphans(p_dir->get_subdir(i), p_referenced, p_prefixes, r_paths);
+	}
+	for (int i = 0; i < p_dir->get_file_count(); i++) {
+		const String path = p_dir->get_file_path(i);
+		if (p_referenced.has(path)) {
+			r_paths.insert(path);
+			continue;
+		}
+		bool by_prefix = false;
+		for (const String &prefix : p_prefixes) {
+			if (path.begins_with(prefix)) {
+				by_prefix = true;
+				break;
+			}
+		}
+		if (by_prefix) {
+			r_paths.insert(path);
+			continue;
+		}
+		// Only things that are found through dependencies are chosen for dropping
+		const String type = p_dir->get_file_type(i);
+		static const char *always_keep[] = { "GDScript", "CSharpScript", "Script", "GDExtension", "RDShaderFile", "ShaderInclude", "Shader", "VisualShader", "Translation", "OptimizedTranslation", nullptr };
+		// Keep the resource unkown to the editor
+		bool keep = type.is_empty();
+		for (int k = 0; always_keep[k] != nullptr && !keep; k++) {
+			keep = type == always_keep[k];
+		}
+		if (keep) {
+			r_paths.insert(path);
+		}
+	}
+}
+
+
+void EditorExportPlatform::_export_find_non_orphan_resources(const Ref<EditorExportPreset> &p_preset, HashSet<String> &p_paths) {
+	EditorFileSystemDirectory *fs = EditorFileSystem::get_singleton()->get_filesystem();
+	HashSet<String> referenced;
+	_collect_file_deps(fs, referenced);
+
+	List<PropertyInfo> props;
+	ProjectSettings::get_singleton()->get_property_list(&props);
+	for (const PropertyInfo &pi : props) {
+		const Variant value = get_project_setting(p_preset, pi.name);
+		if (value.get_type() != Variant::STRING && value.get_type() != Variant::STRING_NAME) {
+			continue;
+		}
+		String path = value;
+		if (path.begins_with("*")) {
+			path = path.substr(1);
+		}
+		if (!path.begins_with("res://") && !path.begins_with("uid://")) {
+			continue;
+		}
+		path = ResourceUID::ensure_path(path);
+		if (!path.is_empty()) {
+			referenced.insert(path);
+		}
+	}
+
+	// String references in text files
+	HashSet<String> all_files;
+	_collect_all_files(fs, all_files);
+
+	HashSet<String> tokens;
+	HashMap<String, String> prefix_sources;
+	HashMap<String, String> token_sources;
+	_collect_text_references(fs, tokens, prefix_sources, token_sources);
+	for (const String &t : tokens) {
+		if (all_files.has(t)) {
+			referenced.insert(t);
+		} else if (t.length() > 6 && !t.ends_with("://")) {
+			// Not a file
+			if (!prefix_sources.has(t)) {
+				prefix_sources[t] = token_sources.has(t) ? token_sources[t] : String();
+			}
+		}
+	}
+	Vector<String> prefixes;
+	for (const KeyValue<String, String> &E : prefix_sources) {
+		prefixes.push_back(E.key);
+	}
+	prefixes.sort();
+
+	_collect_non_orphans(fs, referenced, prefixes, p_paths);
+
+	Vector<String> dropped;
+	for (const String &f : all_files) {
+		if (!p_paths.has(f)) {
+			dropped.push_back(f);
+		}
+	}
+	dropped.sort();
+
+	const String report_path = EditorPaths::get_singleton()->get_project_settings_dir().path_join("export_dropped_orphans.txt");
+	Ref<FileAccess> report = FileAccess::open(report_path, FileAccess::WRITE);
+	if (report.is_valid()) {
+		report->store_line(vformat("# Export all resources except orphans: %d files kept, %d dropped.", p_paths.size(), dropped.size()));
+		report->store_line("# Files are kept when another file depends on them, or when a script/scene/resource/data file contains their res:// or uid:// path.");
+		report->store_line("# Paths that look built at runtime keep everything starting with them:");
+		for (const String &prefix : prefixes) {
+			int matched = 0;
+			for (const String &f : all_files) {
+				if (f.begins_with(prefix)) {
+					matched++;
+				}
+			}
+			if (matched > 0) {
+				report->store_line(vformat("#   %s* (%d files, from %s)", prefix, matched, prefix_sources[prefix]));
+			}
+		}
+		report->store_line("");
+		for (const String &f : dropped) {
+			report->store_line(f);
+		}
+	}
+	print_line(vformat("Export except orphans: kept %d files, dropped %d unreferenced files. List: %s", p_paths.size(), dropped.size(), ProjectSettings::get_singleton()->globalize_path(report_path)));
 }
 
 void EditorExportPlatform::_export_find_resources(EditorFileSystemDirectory *p_dir, HashSet<String> &p_paths) {
@@ -1299,6 +1994,10 @@ Error EditorExportPlatform::_export_project_files(const Ref<EditorExportPreset> 
 }
 
 Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &p_preset, bool p_debug, SaveFileFunction p_save_func, RemoveFileFunction p_remove_func, void *p_udata, SaveSharedObjectFunction p_so_func) {
+	const int texture_size_limit = p_preset->has("texture_format/size_limit") ? int(p_preset->get("texture_format/size_limit")) : 0;
+	const String texture_size_limit_exclude = p_preset->has("texture_format/size_limit_exclude") ? String(p_preset->get("texture_format/size_limit_exclude")) : String();
+	ExportTextureCapStats texture_cap_stats;
+
 	//figure out paths of files that will be exported
 	HashSet<String> paths;
 	Vector<String> path_remaps;
@@ -1314,6 +2013,8 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		}
 	} else if (p_preset->get_export_filter() == EditorExportPreset::EXPORT_CUSTOMIZED) {
 		_export_find_customized_resources(p_preset, EditorFileSystem::get_singleton()->get_filesystem(), p_preset->get_file_export_mode("res://"), paths);
+	} else if (p_preset->get_export_filter() == EditorExportPreset::EXPORT_ALL_EXCEPT_ORPHANS) {
+		_export_find_non_orphan_resources(p_preset, paths);
 	} else {
 		bool scenes_only = p_preset->get_export_filter() == EditorExportPreset::EXPORT_SELECTED_SCENES;
 
@@ -1622,13 +2323,13 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 					String remap = F;
 					if (remap == "path") {
 						save_info.path = config->get_value("remap", remap);
-						err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(save_info.path));
+						err = save_proxy.save_file(p_preset, p_udata, save_info, _export_imported_file_bytes(save_info.path, path, config, texture_size_limit, texture_size_limit_exclude, texture_cap_stats));
 					} else if (remap.begins_with("path.")) {
 						String feature = remap.get_slicec('.', 1);
 
 						if (remap_features.has(feature)) {
 							save_info.path = config->get_value("remap", remap);
-							err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(save_info.path));
+							err = save_proxy.save_file(p_preset, p_udata, save_info, _export_imported_file_bytes(save_info.path, path, config, texture_size_limit, texture_size_limit_exclude, texture_cap_stats));
 						} else {
 							// Remove paths if feature not enabled.
 							config->erase_section_key("remap", remap);
@@ -1684,6 +2385,17 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(export_path));
 			if (err != OK) {
 				return err;
+			}
+		}
+	}
+
+	if (texture_size_limit > 0) {
+		print_line(vformat("Texture size limit %d: capped %d textures, %.1f MB -> %.1f MB (saved %.1f MB).", texture_size_limit, texture_cap_stats.capped,
+				texture_cap_stats.bytes_before / 1048576.0, texture_cap_stats.bytes_after / 1048576.0, (texture_cap_stats.bytes_before - texture_cap_stats.bytes_after) / 1048576.0));
+		if (texture_cap_stats.skipped > 0) {
+			print_line(vformat("Texture size limit: %d textures over the limit were left as-is (VRAM-compressed without mipmaps, Basis Universal, or unreadable):", texture_cap_stats.skipped));
+			for (const String &skipped_path : texture_cap_stats.skipped_paths) {
+				print_line("  " + skipped_path);
 			}
 		}
 	}
@@ -2243,6 +2955,9 @@ bool EditorExportPlatform::_encrypt_and_store_directory(Ref<FileAccess> p_fd, Pa
 		if (p_pack_data.file_ofs[i].delta) {
 			flags |= PACK_FILE_DELTA;
 		}
+		if (p_pack_data.file_ofs[i].compressed) {
+			flags |= PACK_FILE_COMPRESSED;
+		}
 		fhead->store_32(flags);
 	}
 
@@ -2318,12 +3033,18 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 	pd.f = f;
 	pd.so_files = p_so_files;
 	pd.path = p_path;
+	pd.compression_level = p_preset->has("binary_format/pck_compression") ? int(p_preset->get("binary_format/pck_compression")) : 0;
 
 	Error err = export_project_files(p_preset, p_debug, p_save_func, p_remove_func, &pd, _pack_add_shared_object);
 
 	if (err != OK) {
 		add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Failed to export project files."));
 		return err;
+	}
+
+	if (pd.compression_level > 0 || pd.shared_count > 0) {
+		print_line(vformat("PCK: %.1f MB of file data stored as %.1f MB. %d files compressed (zstd level %d), %d identical files stored once (%.1f MB).",
+				(pd.original_bytes + pd.shared_bytes) / 1048576.0, pd.stored_bytes / 1048576.0, pd.compressed_count, pd.compression_level, pd.shared_count, pd.shared_bytes / 1048576.0));
 	}
 
 	if (pd.file_ofs.is_empty()) {

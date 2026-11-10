@@ -216,7 +216,13 @@ void ViewportTexture::_setup_local_to_scene(const Node *p_loc_scene) {
 	vp_pending = false;
 
 	Node *vpn = p_loc_scene->get_node_or_null(path);
-	ERR_FAIL_NULL_MSG(vpn, "Path to node is invalid: '" + String(path) + "'.");
+#ifdef TOOLS_ENABLED
+	if (!vpn && Engine::get_singleton()->is_editor_hint() && String(path).begins_with("..")) {
+		print_verbose(vformat("ViewportTexture: \"%s\" points outside \"%s\" and resolves only when that scene is instanced.", String(path), p_loc_scene->get_scene_file_path()));
+		return;
+	}
+#endif
+	ERR_FAIL_NULL_MSG(vpn, vformat("Path to node is invalid: '%s' (from \"%s\").", String(path), p_loc_scene->get_scene_file_path().is_empty() ? String(p_loc_scene->get_name()) : p_loc_scene->get_scene_file_path()));
 	vp = Object::cast_to<Viewport>(vpn);
 	ERR_FAIL_NULL_MSG(vp, "Path to node does not point to a viewport: '" + String(path) + "'.");
 
