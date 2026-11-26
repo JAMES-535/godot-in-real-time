@@ -237,6 +237,17 @@ private:
 	Ref<LightmapGIData> light_data;
 	Node *last_owner = nullptr;
 
+	Ref<LightmapGIData> blend_light_data;
+	float light_data_blend = 0.0f;
+	bool blend_layout_compatible = true;
+	void _update_light_data_blend();
+	bool _check_blend_layout_compatible() const;
+	void _update_lightmap_blend_uvs();
+	void _update_blend_shadowmask_channels(bool p_blending);
+	LocalVector<ObjectID> blend_channel_lights;
+	HashMap<ObjectID, int> blend_channel_overrides;
+	RID _get_lightmap_user_instance(int p_user) const;
+
 	struct LightsFound {
 		Transform3D xform;
 		Light3D *light = nullptr;
@@ -317,6 +328,13 @@ protected:
 public:
 	void set_light_data(const Ref<LightmapGIData> &p_data);
 	Ref<LightmapGIData> get_light_data() const;
+
+	void set_blend_light_data(const Ref<LightmapGIData> &p_data);
+	Ref<LightmapGIData> get_blend_light_data() const;
+
+	void set_light_data_blend(float p_amount);
+	void set_light_blend_channels(Node *p_light, int p_current_channel, int p_target_channel);
+	float get_light_data_blend() const;
 
 	void set_bake_quality(BakeQuality p_quality);
 	BakeQuality get_bake_quality() const;

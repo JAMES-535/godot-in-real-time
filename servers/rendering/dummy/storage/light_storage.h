@@ -212,6 +212,7 @@ public:
 	virtual void lightmap_set_specular_intensity(RID p_lightmap, float p_intensity) override {}
 	virtual float lightmap_get_static_light_specular(RID p_lightmap) override { return 0.0f; }
 	virtual void lightmap_set_static_light_specular(RID p_lightmap, float p_intensity) override {}
+	virtual void lightmap_set_blend(RID p_lightmap, RID p_target_lightmap, float p_amount) override {}
 
 	/* LIGHTMAP INSTANCE */
 

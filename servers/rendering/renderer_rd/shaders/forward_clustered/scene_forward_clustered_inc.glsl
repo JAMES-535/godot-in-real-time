@@ -240,6 +240,8 @@ struct Lightmap {
 	vec2 light_texture_size;
 	float exposure_normalization;
 	uint flags;
+	vec4 blend_data;
+	uvec4 blend_flags;
 };
 
 layout(set = 0, binding = 8, std140) restrict readonly buffer Lightmaps {
@@ -369,6 +371,7 @@ struct InstanceData {
 	uint layer_mask;
 	mat3x4 prev_transform;
 	vec4 lightmap_uv_scale;
+	vec4 lightmap_blend_uv_scale;
 #ifdef USE_DOUBLE_PRECISION
 	vec4 model_precision;
 	vec4 prev_model_precision;
@@ -396,7 +399,7 @@ layout(set = 1, binding = 5) uniform texture2D shadow_atlas;
 
 layout(set = 1, binding = 6) uniform texture2D directional_shadow_atlas;
 
-layout(set = 1, binding = 7) uniform texture2DArray lightmap_textures[MAX_LIGHTMAP_TEXTURES * 2];
+layout(set = 1, binding = 7) uniform texture2DArray lightmap_textures[MAX_LIGHTMAP_TEXTURES * 4];
 
 layout(set = 1, binding = 8) uniform texture3D voxel_gi_textures[MAX_VOXEL_GI_INSTANCES];
 

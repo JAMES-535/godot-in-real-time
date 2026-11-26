@@ -369,6 +369,8 @@ private:
 		float specular_intensity = 0.0f;
 		float static_light_specular = 1.0f;
 		int shadowmask_layers = 0;
+		RID blend_target;
+		float blend_amount = 0.0f;
 
 		struct BSP {
 			static const int32_t EMPTY_LEAF = INT32_MIN;
@@ -1039,6 +1041,7 @@ public:
 	virtual AABB lightmap_get_aabb(RID p_lightmap) const override;
 	virtual bool lightmap_is_interior(RID p_lightmap) const override;
 	virtual void lightmap_tap_sh_light(RID p_lightmap, const Vector3 &p_point, Color *r_sh) override;
+	void _lightmap_tap_sh_light_single(const Lightmap *p_lm, const Vector3 &p_point, Color *r_sh) const;
 	virtual void lightmap_set_probe_capture_update_speed(float p_speed) override;
 
 	Dependency *lightmap_get_dependency(RID p_lightmap) const;
@@ -1052,6 +1055,23 @@ public:
 	virtual void lightmap_set_specular_intensity(RID p_lightmap, float p_intensity) override;
 	virtual float lightmap_get_static_light_specular(RID p_lightmap) override;
 	virtual void lightmap_set_static_light_specular(RID p_lightmap, float p_intensity) override;
+	virtual void lightmap_set_blend(RID p_lightmap, RID p_target_lightmap, float p_amount) override;
+	
+	_FORCE_INLINE_ RID lightmap_get_blend_target(RID p_lightmap) const {
+		const Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+		if (lm == nullptr || lm->blend_amount <= 0.0f || lm->blend_target == p_lightmap) {
+			return RID();
+		}
+		const Lightmap *target = lightmap_owner.get_or_null(lm->blend_target);
+		if (target == nullptr || !target->light_texture.is_valid()) {
+			return RID();
+		}
+		return lm->blend_target;
+	}
+	_FORCE_INLINE_ float lightmap_get_blend_amount(RID p_lightmap) const {
+		const Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+		return lm ? lm->blend_amount : 0.0f;
+	}
 
 	virtual float lightmap_get_probe_capture_update_speed() const override {
 		return lightmap_probe_capture_update_speed;

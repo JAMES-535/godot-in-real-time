@@ -444,6 +444,7 @@ public:
 	virtual void lightmap_set_specular_intensity(RID p_lightmap, float p_intensity) = 0;
 	virtual float lightmap_get_static_light_specular(RID p_lightmap) = 0;
 	virtual void lightmap_set_static_light_specular(RID p_lightmap, float p_intensity) = 0;
+	virtual void lightmap_set_blend(RID p_lightmap, RID p_target_lightmap, float p_amount) = 0;
 
 	/* PARTICLES API */
 
@@ -776,6 +777,7 @@ public:
 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
 	virtual void instance_geometry_set_visibility_range(RID p_instance, float p_min, float p_max, float p_min_margin, float p_max_margin, RSE::VisibilityRangeFadeMode p_fade_mode) = 0;
 	virtual void instance_geometry_set_lightmap(RID p_instance, RID p_lightmap, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice) = 0;
+	virtual void instance_geometry_set_lightmap_blend_uv(RID p_instance, const Rect2 &p_uv_scale, int p_slice_index) = 0;
 	virtual void instance_geometry_set_lod_bias(RID p_instance, float p_lod_bias) = 0;
 	virtual void instance_geometry_set_transparency(RID p_instance, float p_transparency) = 0;
 

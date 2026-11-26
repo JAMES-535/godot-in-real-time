@@ -2246,6 +2246,21 @@ void LightStorage::lightmap_tap_sh_light(RID p_lightmap, const Vector3 &p_point,
 	Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
 	ERR_FAIL_NULL(lm);
 
+	_lightmap_tap_sh_light_single(lm, p_point, r_sh);
+
+	RID target_rid = lightmap_get_blend_target(p_lightmap);
+	if (target_rid.is_valid()) {
+		const Lightmap *target = lightmap_owner.get_or_null(target_rid);
+		Color target_sh[9];
+		_lightmap_tap_sh_light_single(target, p_point, target_sh);
+		const float t = CLAMP(lm->blend_amount, 0.0f, 1.0f);
+		for (int i = 0; i < 9; i++) {
+			r_sh[i] = r_sh[i].lerp(target_sh[i], t);
+		}
+	}
+}
+
+void LightStorage::_lightmap_tap_sh_light_single(const Lightmap *lm, const Vector3 &p_point, Color *r_sh) const {
 	for (int i = 0; i < 9; i++) {
 		r_sh[i] = Color(0, 0, 0, 0);
 	}
@@ -2402,6 +2417,19 @@ void LightStorage::lightmap_set_static_light_specular(RID p_lightmap, float p_in
 	ERR_FAIL_NULL(lm);
 
 	lm->static_light_specular = p_intensity;
+}
+
+void LightStorage::lightmap_set_blend(RID p_lightmap, RID p_target_lightmap, float p_amount) {
+	Lightmap *lm = lightmap_owner.get_or_null(p_lightmap);
+	ERR_FAIL_NULL(lm);
+
+	p_amount = CLAMP(p_amount, 0.0f, 1.0f);
+	if (lm->blend_target == p_target_lightmap && lm->blend_amount == p_amount) {
+		return;
+	}
+	lm->blend_target = p_target_lightmap;
+	lm->blend_amount = p_amount;
+	lm->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 }
 
 /* LIGHTMAP INSTANCE */

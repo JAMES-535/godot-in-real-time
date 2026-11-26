@@ -33,6 +33,8 @@
 #include "core/config/engine.h"
 #include "scene/main/scene_tree.h"
 #include "core/config/project_settings.h"
+#include "core/templates/hash_map.h"
+#include "core/templates/hash_set.h"
 #include "core/io/config_file.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
@@ -1936,6 +1938,7 @@ void LightmapGI::_assign_lightmaps() {
 	} else {
 		set_process_internal(false);
 	}
+	_update_lightmap_blend_uvs();
 }
 
 void LightmapGI::_retry_pending_lightmap_users() {
@@ -1952,7 +1955,11 @@ void LightmapGI::_retry_pending_lightmap_users() {
 			still_missing.push_back(idx);
 		}
 	}
+	const bool assigned_some = still_missing.size() < pending_lightmap_users.size();
 	pending_lightmap_users = still_missing;
+	if (assigned_some) {
+		_update_lightmap_blend_uvs();
+	}
 
 	if (pending_lightmap_users.is_empty()) {
 		set_process_internal(false);
@@ -2002,6 +2009,7 @@ void LightmapGI::_clear_lightmaps() {
 
 void LightmapGI::set_light_data(const Ref<LightmapGIData> &p_data) {
 	if (light_data.is_valid()) {
+		RS::get_singleton()->lightmap_set_blend(light_data->get_rid(), RID(), 0.0f);
 		if (is_inside_tree()) {
 			_clear_lightmaps();
 		}
@@ -2019,11 +2027,186 @@ void LightmapGI::set_light_data(const Ref<LightmapGIData> &p_data) {
 		light_data->update_static_light_specular(static_light_specular);
 	}
 
+	blend_layout_compatible = _check_blend_layout_compatible();
+	_update_lightmap_blend_uvs();
+	_update_light_data_blend();
+	update_configuration_warnings();
 	update_gizmos();
 }
 
 Ref<LightmapGIData> LightmapGI::get_light_data() const {
 	return light_data;
+}
+
+bool LightmapGI::_check_blend_layout_compatible() const {
+	if (light_data.is_null() || blend_light_data.is_null() || light_data == blend_light_data) {
+		return true;
+	}
+	return light_data->is_using_spherical_harmonics() == blend_light_data->is_using_spherical_harmonics();
+}
+
+RID LightmapGI::_get_lightmap_user_instance(int p_user) const {
+	Node *node = get_node_or_null(light_data->get_user_path(p_user));
+	if (!node) {
+		return RID();
+	}
+	int instance_idx = light_data->get_user_sub_instance(p_user);
+	if (instance_idx >= 0) {
+		return node->call("get_bake_mesh_instance", instance_idx);
+	}
+	VisualInstance3D *vi = Object::cast_to<VisualInstance3D>(node);
+	return vi ? vi->get_instance() : RID();
+}
+
+void LightmapGI::_update_lightmap_blend_uvs() {
+	if (light_data.is_null() || !is_inside_tree()) {
+		return;
+	}
+	const bool blending = blend_light_data.is_valid() && blend_light_data != light_data && blend_layout_compatible;
+
+	HashMap<String, int> target_users;
+	if (blending) {
+		for (int i = 0; i < blend_light_data->get_user_count(); i++) {
+			target_users[String(blend_light_data->get_user_path(i)) + "#" + itos(blend_light_data->get_user_sub_instance(i))] = i;
+		}
+	}
+
+	int missing = 0;
+	for (int i = 0; i < light_data->get_user_count(); i++) {
+		RID user_instance = _get_lightmap_user_instance(i);
+		if (!user_instance.is_valid()) {
+			continue;
+		}
+		Rect2 uv_scale;
+		int slice = 0;
+		if (blending) {
+			const int *j = target_users.getptr(String(light_data->get_user_path(i)) + "#" + itos(light_data->get_user_sub_instance(i)));
+			if (j) {
+				uv_scale = blend_light_data->get_user_lightmap_uv_scale(*j);
+				slice = blend_light_data->get_user_lightmap_slice_index(*j);
+			} else {
+				missing++;
+			}
+		}
+		RS::get_singleton()->instance_geometry_set_lightmap_blend_uv(user_instance, uv_scale, slice);
+	}
+
+	if (missing > 0) {
+		WARN_PRINT(vformat("LightmapGI \"%s\": %d meshes arent in the blend light data, so they wont blend", get_name(), missing));
+	}
+
+	_update_blend_shadowmask_channels(blending);
+}
+
+void LightmapGI::_update_blend_shadowmask_channels(bool p_blending) {
+	for (const ObjectID &id : blend_channel_lights) {
+		Light3D *light = ObjectDB::get_instance<Light3D>(id);
+		if (light) {
+			RS::get_singleton()->light_set_shadowmask_channel(light->get_light_rid(), light->get_shadowmask_channel());
+		}
+	}
+	blend_channel_lights.clear();
+
+	if (!p_blending) {
+		blend_channel_overrides.clear();
+		return;
+	}
+
+	HashMap<String, int> current;
+	HashMap<String, int> target;
+	for (const KeyValue<Variant, Variant> &kv : light_data->get_shadowmask_light_channels()) {
+		current[String(kv.key)] = kv.value;
+	}
+	for (const KeyValue<Variant, Variant> &kv : blend_light_data->get_shadowmask_light_channels()) {
+		target[String(kv.key)] = kv.value;
+	}
+	HashSet<String> paths;
+	for (const KeyValue<String, int> &kv : current) {
+		paths.insert(kv.key);
+	}
+	for (const KeyValue<String, int> &kv : target) {
+		paths.insert(kv.key);
+	}
+	int unresolved = 0;
+	for (const String &path : paths) {
+		Light3D *light = Object::cast_to<Light3D>(get_node_or_null(NodePath(path)));
+		if (!light) {
+			unresolved++;
+			continue;
+		}
+		const int *cc = current.getptr(path);
+		const int *tc = target.getptr(path);
+		const int current_channel = cc ? CLAMP(*cc, 0, 62) : 63;
+		const int target_channel = tc ? CLAMP(*tc, 0, 62) : 63;
+		RS::get_singleton()->light_set_shadowmask_channel(light->get_light_rid(), 4096 | current_channel | (target_channel << 6));
+		blend_channel_lights.push_back(light->get_instance_id());
+	}
+	if (unresolved > 0) {
+		WARN_PRINT_ONCE(vformat("LightmapGI \"%s\": %d light paths stored in the baked light data no longer exist", get_name(), unresolved));
+	}
+
+	for (const KeyValue<ObjectID, int> &kv : blend_channel_overrides) {
+		Light3D *light = ObjectDB::get_instance<Light3D>(kv.key);
+		if (!light) {
+			continue;
+		}
+		RS::get_singleton()->light_set_shadowmask_channel(light->get_light_rid(), kv.value);
+		if (blend_channel_lights.find(kv.key) < 0) {
+			blend_channel_lights.push_back(kv.key);
+		}
+	}
+}
+
+void LightmapGI::set_light_blend_channels(Node *p_light, int p_current_channel, int p_target_channel) {
+	Light3D *light = Object::cast_to<Light3D>(p_light);
+	ERR_FAIL_NULL(light);
+	if (light_data.is_null() || blend_light_data.is_null() || blend_light_data == light_data || !blend_layout_compatible) {
+		return;
+	}
+	const int current_channel = p_current_channel > 0 ? MIN(p_current_channel, 62) : 63;
+	const int target_channel = p_target_channel > 0 ? MIN(p_target_channel, 62) : 63;
+	const int encoded = 4096 | current_channel | (target_channel << 6);
+	const ObjectID id = light->get_instance_id();
+	blend_channel_overrides[id] = encoded;
+	RS::get_singleton()->light_set_shadowmask_channel(light->get_light_rid(), encoded);
+	if (blend_channel_lights.find(id) < 0) {
+		blend_channel_lights.push_back(id);
+	}
+}
+
+void LightmapGI::_update_light_data_blend() {
+	if (light_data.is_null()) {
+		return;
+	}
+	RID target;
+	if (blend_light_data.is_valid() && blend_light_data != light_data && blend_layout_compatible && light_data_blend > 0.0f) {
+		target = blend_light_data->get_rid();
+	}
+	RS::get_singleton()->lightmap_set_blend(light_data->get_rid(), target, target.is_valid() ? light_data_blend : 0.0f);
+}
+
+void LightmapGI::set_blend_light_data(const Ref<LightmapGIData> &p_data) {
+	blend_light_data = p_data;
+	blend_layout_compatible = _check_blend_layout_compatible();
+	if (!blend_layout_compatible) {
+		WARN_PRINT(vformat("LightmapGI \"%s\": the blend light data uses a different Directional setting than the current light data, so they cant be blended", get_name()));
+	}
+	_update_lightmap_blend_uvs();
+	_update_light_data_blend();
+	update_configuration_warnings();
+}
+
+Ref<LightmapGIData> LightmapGI::get_blend_light_data() const {
+	return blend_light_data;
+}
+
+void LightmapGI::set_light_data_blend(float p_amount) {
+	light_data_blend = CLAMP(p_amount, 0.0f, 1.0f);
+	_update_light_data_blend();
+}
+
+float LightmapGI::get_light_data_blend() const {
+	return light_data_blend;
 }
 
 void LightmapGI::set_bake_quality(BakeQuality p_quality) {
@@ -2339,6 +2522,10 @@ void LightmapGI::set_static_light_specular(float p_strength) {
 PackedStringArray LightmapGI::get_configuration_warnings() const {
 	PackedStringArray warnings = VisualInstance3D::get_configuration_warnings();
 
+	if (!blend_layout_compatible) {
+		warnings.push_back(RTR("Blend Light Data was baked with a different Directional setting than Light Data, so the two cant be blended"));
+	}
+
 #ifdef MODULE_LIGHTMAPPER_RD_ENABLED
 	if (!DisplayServer::get_singleton()->can_create_rendering_device()) {
 		warnings.push_back(vformat(RTR("Lightmaps can only be baked from a GPU that supports the RenderingDevice backends.\nYour GPU (%s) does not support RenderingDevice, as it does not support Vulkan, Direct3D 12, or Metal.\nLightmap baking will not be available on this device, although rendering existing baked lightmaps will work."), RenderingServer::get_singleton()->get_video_adapter_name()));
@@ -2397,6 +2584,12 @@ void LightmapGI::_validate_property(PropertyInfo &p_property) const {
 void LightmapGI::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_light_data", "data"), &LightmapGI::set_light_data);
 	ClassDB::bind_method(D_METHOD("get_light_data"), &LightmapGI::get_light_data);
+
+	ClassDB::bind_method(D_METHOD("set_blend_light_data", "data"), &LightmapGI::set_blend_light_data);
+	ClassDB::bind_method(D_METHOD("get_blend_light_data"), &LightmapGI::get_blend_light_data);
+	ClassDB::bind_method(D_METHOD("set_light_data_blend", "amount"), &LightmapGI::set_light_data_blend);
+	ClassDB::bind_method(D_METHOD("get_light_data_blend"), &LightmapGI::get_light_data_blend);
+	ClassDB::bind_method(D_METHOD("set_light_blend_channels", "light", "current_channel", "target_channel"), &LightmapGI::set_light_blend_channels);
 
 	ClassDB::bind_method(D_METHOD("set_bake_quality", "bake_quality"), &LightmapGI::set_bake_quality);
 	ClassDB::bind_method(D_METHOD("get_bake_quality"), &LightmapGI::get_bake_quality);
@@ -2504,6 +2697,8 @@ void LightmapGI::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "cross_zone_bake"), "set_cross_zone_bake", "is_cross_zone_bake");
 	ADD_GROUP("Data", "");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "light_data", PROPERTY_HINT_RESOURCE_TYPE, LightmapGIData::get_class_static()), "set_light_data", "get_light_data");
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "blend_light_data", PROPERTY_HINT_RESOURCE_TYPE, LightmapGIData::get_class_static()), "set_blend_light_data", "get_blend_light_data");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "light_data_blend", PROPERTY_HINT_RANGE, "0,1,0.001"), "set_light_data_blend", "get_light_data_blend");
 
 	BIND_ENUM_CONSTANT(BAKE_QUALITY_LOW);
 	BIND_ENUM_CONSTANT(BAKE_QUALITY_MEDIUM);

@@ -873,6 +873,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 		instance_data.layer_mask = inst->layer_mask;
 		instance_data.instance_uniforms_ofs = uint32_t(inst->shader_uniforms_offset);
 		instance_data.set_lightmap_uv_scale(inst->lightmap_uv_scale);
+		instance_data.set_lightmap_blend_uv_scale(inst->lightmap_blend_uv_scale, inst->lightmap_blend_slice_index);
 
 		AABB surface_aabb = AABB(Vector3(0.0, 0.0, 0.0), Vector3(1.0, 1.0, 1.0));
 		uint64_t format = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_format(surface->surface);
@@ -1309,6 +1310,30 @@ void RenderForwardClustered::_setup_lightmaps(const RenderDataRD *p_render_data,
 		scene_state.lightmap_has_specular[i] = scene_state.lightmap_has_sh[i] && (specular_intensity > 0.0f);
 		// Static light specular on lightmapped surfaces
 		scene_state.lightmaps[i].normal_xform_and_specular_intensity[7] = light_storage->lightmap_get_static_light_specular(lightmap);
+
+		scene_state.lightmaps[i].blend_data[0] = 0.0f;
+		scene_state.lightmaps[i].blend_data[1] = 1.0f;
+		scene_state.lightmaps[i].blend_data[2] = lightmap_size[0];
+		scene_state.lightmaps[i].blend_data[3] = lightmap_size[1];
+		scene_state.lightmaps[i].blend_flags[0] = 0;
+		scene_state.lightmaps[i].blend_flags[1] = 0;
+		scene_state.lightmaps[i].blend_flags[2] = 0;
+		scene_state.lightmaps[i].blend_flags[3] = 0;
+		scene_state.lightmap_blend_targets[i] = RID();
+		RID blend_target = light_storage->lightmap_get_blend_target(lightmap);
+		if (blend_target.is_valid() && light_storage->lightmap_uses_spherical_harmonics(blend_target) == scene_state.lightmap_has_sh[i]) {
+			Vector2i blend_size = light_storage->lightmap_get_light_texture_size(blend_target);
+			scene_state.lightmaps[i].blend_data[0] = light_storage->lightmap_get_blend_amount(lightmap);
+			if (p_render_data->camera_attributes.is_valid()) {
+				float baked_exposure = light_storage->lightmap_get_baked_exposure_normalization(lightmap);
+				float target_baked_exposure = light_storage->lightmap_get_baked_exposure_normalization(blend_target);
+				scene_state.lightmaps[i].blend_data[1] = baked_exposure / MAX(target_baked_exposure, 1e-6f);
+			}
+			scene_state.lightmaps[i].blend_data[2] = blend_size[0];
+			scene_state.lightmaps[i].blend_data[3] = blend_size[1];
+			scene_state.lightmaps[i].blend_flags[0] = uint32_t(light_storage->lightmap_get_shadowmask_mode(blend_target)) | (uint32_t(light_storage->lightmap_get_shadowmask_layers(blend_target)) << 8);
+			scene_state.lightmap_blend_targets[i] = blend_target;
+		}
 
 		scene_state.lightmaps_used++;
 	}
@@ -3546,23 +3571,34 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(u);
 	}
 	{
+		// Layout: [0, max) lightmaps, [max, 2*max) shadowmasks,
+		// [2*max, 3*max) blend target lightmaps, [3*max, 4*max) blend target shadowmasks.
 		Vector<RID> textures;
-		textures.resize(scene_state.max_lightmaps * 2);
+		textures.resize(scene_state.max_lightmaps * 4);
 
 		RID default_tex = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
-		for (uint32_t i = 0; i < scene_state.max_lightmaps * 2; i++) {
-			uint32_t current_lightmap_index = i < scene_state.max_lightmaps ? i : i - scene_state.max_lightmaps;
-			
+		for (uint32_t i = 0; i < scene_state.max_lightmaps * 4; i++) {
+			uint32_t range = i / scene_state.max_lightmaps;
+			uint32_t current_lightmap_index = i % scene_state.max_lightmaps;
+
 			if (p_render_data && current_lightmap_index < scene_state.lightmaps_used) {
 				RID base = light_storage->lightmap_instance_get_lightmap(scene_state.lightmap_ids[current_lightmap_index]);
 				RID texture;
 
-				if (i < scene_state.max_lightmaps) {
+				if (range == 0) {
 					// Lightmap
 					texture = light_storage->lightmap_get_texture(base);
-				} else {
+				} else if (range == 1) {
 					// Shadowmask
 					texture = light_storage->shadowmask_get_texture(base);
+				} else if (scene_state.lightmap_blend_targets[current_lightmap_index].is_valid()) {
+					if (range == 2) {
+						// Lightmap blend target
+						texture = light_storage->lightmap_get_texture(scene_state.lightmap_blend_targets[current_lightmap_index]);
+					} else {
+						// Lightmap blend target shadowmask
+						texture = light_storage->shadowmask_get_texture(scene_state.lightmap_blend_targets[current_lightmap_index]);
+					}
 				}
 
 				if (texture.is_valid()) {
@@ -3924,7 +3960,7 @@ RID RenderForwardClustered::_setup_sdfgi_render_pass_uniform_set(RID p_albedo_te
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 
 		RID default_tex = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
-		for (uint32_t i = 0; i < scene_state.max_lightmaps * 2; i++) {
+		for (uint32_t i = 0; i < scene_state.max_lightmaps * 4; i++) {
 			u.append_id(default_tex);
 		}
 
@@ -5051,6 +5087,13 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_use_lightmap(
 	lightmap_instance = p_lightmap_instance;
 	lightmap_uv_scale = p_lightmap_uv_scale;
 	lightmap_slice_index = p_lightmap_slice_index;
+
+	_mark_dirty();
+}
+
+void RenderForwardClustered::GeometryInstanceForwardClustered::set_lightmap_blend_uv(const Rect2 &p_uv_scale, int p_slice_index) {
+	lightmap_blend_uv_scale = p_uv_scale;
+	lightmap_blend_slice_index = MAX(p_slice_index, 0);
 
 	_mark_dirty();
 }

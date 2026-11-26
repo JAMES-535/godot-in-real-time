@@ -15,6 +15,17 @@
 	<tutorials>
 		<link title="Using Lightmap global illumination">$DOCS_URL/tutorials/3d/global_illumination/using_lightmap_gi.html</link>
 	</tutorials>
+	<methods>
+		<method name="set_light_blend_channels">
+			<return type="void" />
+			<param index="0" name="light" type="Node" />
+			<param index="1" name="current_channel" type="int" />
+			<param index="2" name="target_channel" type="int" />
+			<description>
+				While [member blend_light_data] is set, tells the renderer which baked mask channel [param light] uses in [member light_data] and in [member blend_light_data] ([code]-1[/code] if the light isnt part of that bake).
+			</description>
+		</method>
+	</methods>
 	<members>
 		<member name="bias" type="float" setter="set_bias" getter="get_bias" default="0.0005">
 			The bias to use when computing shadows. Increasing [member bias] can fix shadow acne on the resulting baked lightmap, but can introduce peter-panning (shadows not connecting to their casters). Real-time [Light3D] shadows are not affected by this [member bias] property.
@@ -22,6 +33,9 @@
 		<member name="bounce_indirect_energy" type="float" setter="set_bounce_indirect_energy" getter="get_bounce_indirect_energy" default="1.0">
 			The energy multiplier for each bounce. Higher values will make indirect lighting brighter. A value of [code]1.0[/code] represents physically accurate behavior, but higher values can be used to make indirect lighting propagate more visibly when using a low number of bounces. This can be used to speed up bake times by lowering the number of [member bounces] then increasing [member bounce_indirect_energy].
 			[b]Note:[/b] [member bounce_indirect_energy] only has an effect if [member bounces] is set to a value greater than or equal to [code]1[/code].
+		</member>
+		<member name="blend_light_data" type="LightmapGIData" setter="set_blend_light_data" getter="get_blend_light_data">
+			A second bake of the same scene to blend [member light_data] towards, by [member light_data_blend]
 		</member>
 		<member name="bounces" type="int" setter="set_bounces" getter="get_bounces" default="3">
 			Number of light bounces that are taken into account during baking. Higher values result in brighter, more realistic lighting, at the cost of longer bake times. If set to [code]0[/code], only environment lighting, direct light and emissive lighting is baked.
@@ -64,6 +78,9 @@
 		</member>
 		<member name="light_data" type="LightmapGIData" setter="set_light_data" getter="get_light_data">
 			The [LightmapGIData] associated to this [LightmapGI] node. This resource is automatically created after baking, and is not meant to be created manually.
+		</member>
+		<member name="light_data_blend" type="float" setter="set_light_data_blend" getter="get_light_data_blend" default="0.0">
+			How far [member light_data] is blended towards [member blend_light_data]. [code]0.0[/code] shows only [member light_data], [code]1.0[/code] shows only [member blend_light_data]
 		</member>
 		<member name="max_texture_size" type="int" setter="set_max_texture_size" getter="get_max_texture_size" default="16384">
 			The maximum texture size for the generated texture atlas. Higher values will result in fewer slices being generated, but may not work on all hardware as a result of hardware limitations on texture sizes. Leave [member max_texture_size] at its default value of [code]16384[/code] if unsure.

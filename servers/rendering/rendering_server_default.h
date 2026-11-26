@@ -558,6 +558,7 @@ public:
 	FUNC2(lightmap_set_specular_intensity, RID, float)
 	FUNC1R(float, lightmap_get_static_light_specular, RID)
 	FUNC2(lightmap_set_static_light_specular, RID, float)
+	FUNC3(lightmap_set_blend, RID, RID, float)
 
 	/* Shadow Atlas */
 	FUNC0R(RID, shadow_atlas_create)
@@ -981,6 +982,7 @@ public:
 
 	FUNC6(instance_geometry_set_visibility_range, RID, float, float, float, float, RSE::VisibilityRangeFadeMode)
 	FUNC4(instance_geometry_set_lightmap, RID, RID, const Rect2 &, int)
+	FUNC3(instance_geometry_set_lightmap_blend_uv, RID, const Rect2 &, int)
 	FUNC2(instance_geometry_set_lod_bias, RID, float)
 	FUNC2(instance_geometry_set_transparency, RID, float)
 	FUNC3(instance_geometry_set_shader_parameter, RID, const StringName &, const Variant &)

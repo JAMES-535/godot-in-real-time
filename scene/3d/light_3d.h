@@ -151,6 +151,7 @@ public:
 
 	void set_shadowmask_channel(int p_channel);
 	int get_shadowmask_channel() const;
+	RID get_light_rid() const { return light; }
 
 	void set_projector(const Ref<Texture2D> &p_texture);
 	Ref<Texture2D> get_projector() const;

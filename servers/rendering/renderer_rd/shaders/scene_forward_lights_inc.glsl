@@ -466,6 +466,9 @@ hvec3 subtractive_light_exact = hvec3(0.0);
 vec3 subtractive_mask[3] = vec3[3](vec3(1.0), vec3(1.0), vec3(1.0));
 int subtractive_mask_channels = 0;
 bool subtractive_exact_light = false;
+vec3 subtractive_blend_mask[3] = vec3[3](vec3(1.0), vec3(1.0), vec3(1.0));
+int subtractive_blend_mask_channels = 0;
+float subtractive_blend = 0.0;
 
 float subtractive_visibility(hvec3 color, half attenuation, hvec3 normal, hvec3 light_dir, hvec3 albedo, int mask_channel, out hvec3 direct) {
 	half ndotl = max(dot(normal, light_dir), half(0.0));
@@ -474,6 +477,22 @@ float subtractive_visibility(hvec3 color, half attenuation, hvec3 normal, hvec3 
 	subtractive_exact_light = false;
 	if (direct_luma <= 1e-5) {
 		return 0.0;
+	}
+	if (mask_channel >= 4096) {
+		int current_channel = mask_channel & 63;
+		int target_channel = (mask_channel >> 6) & 63;
+		bool in_current = current_channel > 0 && current_channel < subtractive_mask_channels;
+		bool in_target = subtractive_blend > 0.0 && target_channel > 0 && target_channel < subtractive_blend_mask_channels;
+		if (in_current || in_target) {
+			subtractive_exact_light = true;
+			float v_current = in_current ? subtractive_mask[current_channel / 3][current_channel % 3] : 0.0;
+			float v_target = in_target ? subtractive_blend_mask[target_channel / 3][target_channel % 3] : 0.0;
+			if (in_current && in_target) {
+				return mix(v_current, v_target, subtractive_blend);
+			}
+			return in_current ? v_current : v_target;
+		}
+		mask_channel = -1;
 	}
 	if (mask_channel > 0 && mask_channel < subtractive_mask_channels) {
 		// This lights visibility was baked into a mask channel

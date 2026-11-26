@@ -434,6 +434,8 @@ public:
 		Instance *lightmap = nullptr;
 		Rect2 lightmap_uv_scale;
 		int lightmap_slice_index;
+		Rect2 lightmap_blend_uv_scale;
+		int lightmap_blend_slice_index = 0;
 		uint32_t lightmap_cull_index;
 		Vector<Color> lightmap_sh; //spherical harmonic
 
@@ -497,6 +499,12 @@ public:
 				case Dependency::DEPENDENCY_CHANGED_AABB: {
 					singleton->_instance_queue_update(instance, true, false);
 
+					if (instance->base_type == RSE::INSTANCE_LIGHTMAP && instance->base_data) {
+						InstanceLightmapData *lightmap_data = static_cast<InstanceLightmapData *>(instance->base_data);
+						for (Instance *E : lightmap_data->geometries) {
+							singleton->_instance_queue_update(E, true, false);
+						}
+					}
 				} break;
 				case Dependency::DEPENDENCY_CHANGED_MULTIMESH_VISIBLE_INSTANCES:
 				case Dependency::DEPENDENCY_CHANGED_MATERIAL: {
@@ -1060,6 +1068,7 @@ public:
 	virtual void instance_geometry_set_visibility_range(RID p_instance, float p_min, float p_max, float p_min_margin, float p_max_margin, RSE::VisibilityRangeFadeMode p_fade_mode);
 
 	virtual void instance_geometry_set_lightmap(RID p_instance, RID p_lightmap, const Rect2 &p_lightmap_uv_scale, int p_slice_index);
+	virtual void instance_geometry_set_lightmap_blend_uv(RID p_instance, const Rect2 &p_uv_scale, int p_slice_index) override;
 	virtual void instance_geometry_set_lod_bias(RID p_instance, float p_lod_bias);
 
 	virtual void instance_geometry_set_shader_parameter(RID p_instance, const StringName &p_parameter, const Variant &p_value);

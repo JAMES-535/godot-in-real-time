@@ -267,7 +267,10 @@ private:
 		float texture_size[2];
 		float exposure_normalization;
 		uint32_t flags;
+		float blend_data[4];
+		uint32_t blend_flags[4];
 	};
+	static_assert(sizeof(LightmapData) == 96, "LightmapData must match the std140 layout in the shader.");
 
 	struct LightmapCaptureData {
 		float sh[9 * 4];
@@ -347,6 +350,7 @@ private:
 			uint32_t layer_mask;
 			float prev_transform[12];
 			float lightmap_uv_scale[4];
+			float lightmap_blend_uv_scale[4];
 #ifdef REAL_T_IS_DOUBLE
 			float model_precision[4];
 			float prev_model_precision[4];
@@ -363,6 +367,14 @@ private:
 				Rect2 *rect = reinterpret_cast<Rect2 *>(lightmap_uv_scale);
 				*rect = p_rect;
 #endif
+			}
+
+			inline void set_lightmap_blend_uv_scale(const Rect2 &p_rect, uint32_t p_slice) {
+				lightmap_blend_uv_scale[0] = p_rect.position.x;
+				lightmap_blend_uv_scale[1] = p_rect.position.y;
+				lightmap_blend_uv_scale[2] = p_rect.size.x;
+				lightmap_blend_uv_scale[3] = p_rect.size.y;
+				compressed_aabb_position[3] = float(p_slice);
 			}
 
 			inline void set_compressed_aabb(const AABB &p_aabb) {
@@ -408,6 +420,7 @@ private:
 		RID lightmap_ids[MAX_LIGHTMAPS];
 		bool lightmap_has_sh[MAX_LIGHTMAPS];
 		bool lightmap_has_specular[MAX_LIGHTMAPS];
+		RID lightmap_blend_targets[MAX_LIGHTMAPS];
 		uint32_t lightmaps_used = 0;
 		uint32_t max_lightmaps;
 		RID lightmap_buffer;
@@ -571,6 +584,8 @@ private:
 		RID lightmap_instance;
 		Rect2 lightmap_uv_scale;
 		uint32_t lightmap_slice_index;
+		Rect2 lightmap_blend_uv_scale;
+		uint32_t lightmap_blend_slice_index = 0;
 		GeometryInstanceLightmapSH *lightmap_sh = nullptr;
 
 		//used during rendering
@@ -605,6 +620,7 @@ private:
 		virtual void set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) override;
 		virtual void reset_motion_vectors() override;
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;
+		virtual void set_lightmap_blend_uv(const Rect2 &p_uv_scale, int p_slice_index) override;
 		virtual void set_lightmap_capture(const Color *p_sh9) override;
 
 		virtual void clear_light_instances() override {}
