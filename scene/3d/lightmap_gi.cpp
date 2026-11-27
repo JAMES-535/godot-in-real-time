@@ -562,7 +562,8 @@ void LightmapGI::_find_meshes_and_lights(Node *p_at_node, Vector<MeshesFound> &m
 
 	Light3D *light = Object::cast_to<Light3D>(p_at_node);
 
-	if (light && light->get_bake_mode() != Light3D::BAKE_DISABLED) {
+	// Skip hidden lights
+	if (light && light->get_bake_mode() != Light3D::BAKE_DISABLED && light->is_visible_in_tree()) {
 		LightsFound lf;
 		lf.xform = get_global_transform().affine_inverse() * light->get_global_transform();
 		lf.light = light;
@@ -1385,6 +1386,8 @@ LightmapGI::BakeError LightmapGI::bake(Node *p_from_node, String p_image_data_pa
 		p_bake_step(0.3, RTR("Creating probes"), p_bake_userdata, true);
 	}
 
+	const int user_probe_count = probes_found.size();
+
 	//bounds need to include the user probes
 	for (int i = 0; i < probes_found.size(); i++) {
 		bounds.expand_to(probes_found[i]);
@@ -1467,6 +1470,8 @@ LightmapGI::BakeError LightmapGI::bake(Node *p_from_node, String p_image_data_pa
 			probes_found.push_back(position);
 		}
 	}
+
+	print_line(vformat("LightmapGI \"%s\": baking %d probes (%d LightmapProbe nodes, %d generated, Gen Probes %s) in bounds %s.", get_name(), probes_found.size(), user_probe_count, probes_found.size() - user_probe_count, gen_probes == GENERATE_PROBES_DISABLED ? "off" : "on", bounds));
 
 	// Add everything to lightmapper
 	const bool use_physical_light_units = GLOBAL_GET("rendering/lights_and_shadows/use_physical_light_units");
